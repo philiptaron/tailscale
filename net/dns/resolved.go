@@ -456,7 +456,7 @@ func (m *resolvedManager) GetBaseConfig() (OSConfig, error) {
 func getResolvedProperty(ctx context.Context, obj dbus.BusObject, prop string) (dbus.Variant, error) {
 	var v dbus.Variant
 	err := obj.CallWithContext(ctx, "org.freedesktop.DBus.Properties.Get", 0, dbusResolvedInterface, prop).Store(&v)
-	return v, err
+	return withoutSlotLinks(v), err
 }
 
 func ifaceNameByIndex(idx int) (string, error) {
