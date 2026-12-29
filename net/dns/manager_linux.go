@@ -68,6 +68,9 @@ func NewOSConfigurator(logf logger.Logf, health *health.Tracker, bus *eventbus.B
 	if !buildfeatures.HasDNS || distro.Get() == distro.JetKVM {
 		return NewNoopManager()
 	}
+	if f, ok := HookSlotOSConfigurator.GetOk(); ok {
+		return f(logf, health, interfaceName)
+	}
 
 	env := newOSConfigEnv{
 		fs:              directFS{},
