@@ -1,0 +1,110 @@
+// Copyright (c) Tailscale Inc & contributors
+// SPDX-License-Identifier: BSD-3-Clause
+
+//go:build !android
+
+package main
+
+import (
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+
+	"golang.org/x/sys/unix"
+)
+
+// ipCommand is the path of the ip command, set by onPrivateHost.
+var ipCommand string
+
+// onPrivateHost reports whether the test runs as root on what looks like a host
+// of its own. That has its own network stack and empty /run and /var/lib, and is
+// otherwise read-only. If not, it runs the calling test again on one and returns
+// false.
+//
+// It needs no privileges, only a kernel that lets anyone make namespaces.
+func onPrivateHost(t *testing.T) bool {
+	t.Helper()
+	const env = "TS_TEST_ON_PRIVATE_HOST"
+	if os.Getenv(env) != t.Name() {
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(exe, "-test.run=^"+t.Name()+"$", "-test.v", "-test.count=1")
+		cmd.Env = append(os.Environ(), env+"="+t.Name())
+		cmd.SysProcAttr = &syscall.SysProcAttr{
+			Pdeathsig:   syscall.SIGKILL,
+			Cloneflags:  unix.CLONE_NEWUSER | unix.CLONE_NEWNET | unix.CLONE_NEWNS,
+			UidMappings: []syscall.SysProcIDMap{{HostID: os.Getuid(), Size: 1}},
+			GidMappings: []syscall.SysProcIDMap{{HostID: os.Getgid(), Size: 1}},
+		}
+		out, err := cmd.CombinedOutput()
+		if len(out) == 0 && err != nil {
+			t.Skipf("can't make namespaces here: %v", err)
+		}
+		t.Logf("on a private host:\n%s", out)
+		if err != nil {
+			t.Error(err)
+		}
+		return false
+	}
+
+	// Find the command first. It may be reached through /run.
+	path, err := exec.LookPath("ip")
+	if err != nil {
+		t.Skip("needs the ip command")
+	}
+	if ipCommand, err = filepath.EvalSymlinks(path); err != nil {
+		t.Fatal(err)
+	}
+	// The real host may run Tailscale too, and the test may run as its root.
+	if err := unix.MountSetattr(unix.AT_FDCWD, "/", unix.AT_RECURSIVE, &unix.MountAttr{Attr_set: unix.MOUNT_ATTR_RDONLY}); err != nil {
+		t.Skipf("can't make the filesystem read-only here: %v", err)
+	}
+	for _, m := range []struct{ fs, dir, data string }{
+		{"tmpfs", "/run", "mode=0755"},
+		{"tmpfs", "/var/lib", "mode=0755"},
+		{"sysfs", "/sys", ""}, // which lists the interfaces
+	} {
+		err := unix.Mount(m.fs, m.dir, m.fs, unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC, m.data)
+		if errors.Is(err, unix.EPERM) || errors.Is(err, unix.EACCES) {
+			t.Skipf("can't mount %s here: %v", m.dir, err)
+		}
+		if err != nil {
+			t.Fatalf("mounting %s: %v", m.dir, err)
+		}
+	}
+	ip(t, "link set lo up")
+	return true
+}
+
+// ip runs the ip command with each of the given lines as its arguments, and
+// returns the output.
+func ip(t *testing.T, lines string) string {
+	t.Helper()
+	var ret strings.Builder
+	for line := range strings.Lines(lines) {
+		if args := strings.Fields(line); len(args) > 0 {
+			out, err := exec.Command(ipCommand, args...).CombinedOutput()
+			if err != nil {
+				t.Fatalf("ip %s: %v\n%s", strings.TrimSpace(line), err, out)
+			}
+			ret.Write(out)
+		}
+	}
+	return ret.String()
+}
+
+// hostPolicy lists all policy rules and routes.
+func hostPolicy(t *testing.T) string {
+	t.Helper()
+	return ip(t, `
+		-4 -N -d rule show
+		-6 -N -d rule show
+		-4 -N -d route show table all
+		-6 -N -d route show table all`)
+}
