@@ -188,6 +188,19 @@ func TestSlotRouter(t *testing.T) {
 			t.Errorf("%s: kernel settings %q; want %q", what, got, kernelSettings)
 		}
 	}
+	// checkStatus checks which unused routes "tailscale status" lists.
+	checkStatus := func(want ...string) {
+		t.Helper()
+		got := strings.Join(r.health.Strings(), "\n")
+		if len(want) == 0 && got != "" {
+			t.Errorf("status shows %q; want nothing", got)
+		}
+		for _, w := range want {
+			if !strings.Contains(got, w) {
+				t.Errorf("status shows %q; want %q", got, w)
+			}
+		}
+	}
 	const own4, own6 = "240.0.0.0/10 dev tailscale1 proto 2\n", "fd7a:115c:a201::/48 dev tailscale1 proto 2\n"
 	none := slotRules4 + "\n" + own4 + slotRules6 + "\n" + own6
 	if err := r.Up(); err != nil {
@@ -222,6 +235,7 @@ func TestSlotRouter(t *testing.T) {
 		fd00:1::/32 dev tailscale1 proto 2
 		fd7a:115c:a201::/48 dev tailscale1 proto 2`,
 		"240.0.1.1/32", "fd7a:115c:a201::1:1/128")
+	checkStatus("10.1.2.0/24 (this host has its own route), fd00:1:1::1/128 (this host has its own route)")
 	// If a new route of the host has only a gateway, the kernel finds the
 	// interface.
 	for _, route := range []string{"-4 route %s 198.18.0.0/15 via 10.1.0.2", "-6 route %s 2001:db8::/32 via fd00:1:1::2"} {
@@ -245,9 +259,18 @@ func TestSlotRouter(t *testing.T) {
 		NetfilterMode:     preftype.NetfilterOn,
 	})
 	check("what an extra slot must ignore", none, "240.0.1.9/32", "fd7a:115c:a201::1:9/128")
+	checkStatus("0.0.0.0/0 (only the main tailnet can use an exit node)", "fe80::/10 (it is neither a private nor a public network)")
+
+	var many []netip.Prefix
+	for i := range 30 {
+		many = append(many, netip.PrefixFrom(netip.AddrFrom4([4]byte{8, byte(i), 0, 0}), 16))
+	}
+	set(&router.Config{Routes: many})
+	checkStatus("8.0.0.0/16 (it is too large", "8.19.0.0/16 (it is too large for a public network), and 10 more")
 
 	set(nil)
 	check("no configuration again", none)
+	checkStatus()
 	set(&router.Config{LocalAddrs: prefixes("100.64.1.1/32"), Routes: prefixes("10.0.0.0/8")})
 	if err := r.Close(); err != nil {
 		t.Errorf("Close: %v", err)

@@ -24,6 +24,7 @@ import (
 	"tailscale.com/net/tsaddr"
 	"tailscale.com/net/tstun"
 	"tailscale.com/types/logger"
+	"tailscale.com/util/mak"
 	"tailscale.com/util/set"
 	"tailscale.com/wgengine/router"
 )
@@ -190,8 +191,8 @@ func newReasons[K comparable](why, old map[K]string, compare func(a, b K) int) (
 	return ret
 }
 
-// maxListed is how many settings of the same kind the log lists. A tailnet can have
-// thousands of routes.
+// maxListed is how many settings of the same kind the log and "tailscale status"
+// list. A tailnet can have thousands of routes.
 const maxListed = 20
 
 // logEach logs a line for each value, unless there are too many.
@@ -324,10 +325,47 @@ func (r *slotRouter) reconcileLocked() error {
 		return err
 	}
 	defer conn.Close()
-	return errors.Join(
+	err = errors.Join(
 		r.reconcileFamily(conn, unix.AF_INET),
 		r.reconcileFamily(conn, unix.AF_INET6),
 	)
+	r.reportUnusedLocked()
+	return err
+}
+
+// unusedRoutes makes "tailscale status" list the subnet routes that an extra slot
+// doesn't use.
+var unusedRoutes = health.Register(&health.Warnable{
+	Code:     "slot-unused-routes",
+	Title:    "Some subnet routes aren't used",
+	Severity: health.SeverityLow,
+	Text: func(args health.Args) string {
+		return "This tailnet's subnet routes that aren't used: " + args[unusedRoutesArg]
+	},
+})
+
+const unusedRoutesArg health.Arg = "routes"
+
+// reportUnusedLocked updates unusedRoutes. r.mu must be held.
+func (r *slotRouter) reportUnusedLocked() {
+	why := maps.Clone(r.refused)
+	for _, hidden := range r.hidden {
+		for p, reason := range hidden {
+			mak.Set(&why, p, reason)
+		}
+	}
+	if len(why) == 0 {
+		r.health.SetHealthy(unusedRoutes)
+		return
+	}
+	var list []string
+	for _, p := range slices.SortedFunc(maps.Keys(why), netip.Prefix.Compare) {
+		list = append(list, fmt.Sprintf("%v (%s)", p, why[p]))
+	}
+	if n := len(list) - maxListed; n > 0 {
+		list = append(list[:maxListed], fmt.Sprintf("and %d more", n))
+	}
+	r.health.SetUnhealthy(unusedRoutes, health.Args{unusedRoutesArg: strings.Join(list, ", ")})
 }
 
 func (r *slotRouter) reconcileFamily(conn *rtnl, family uint8) error {
