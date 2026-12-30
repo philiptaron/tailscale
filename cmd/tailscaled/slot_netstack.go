@@ -10,9 +10,13 @@ import (
 	"net"
 	"net/netip"
 
+	"tailscale.com/net/packet"
+	"tailscale.com/net/tsaddr"
 	"tailscale.com/net/tsdial"
+	"tailscale.com/net/tstun"
 	"tailscale.com/tsd"
 	"tailscale.com/types/nettype"
+	"tailscale.com/wgengine/filter"
 	"tailscale.com/wgengine/netstack"
 )
 
@@ -20,6 +24,7 @@ import (
 // slot. It must run before the stack starts.
 func setUpSlotNetstack(ns *netstack.Impl, dialer *tsdial.Dialer, sys *tsd.System) {
 	useNetstackForTailnet(ns, dialer, sys)
+	refuseForwarding(sys.Tun.Get())
 
 	// After tailscaled's own services, such as "tailscale serve", there are only
 	// connections of tailscaled to this host's own address in the tailnet, and
@@ -66,5 +71,21 @@ func useNetstackForTailnet(ns *netstack.Impl, dialer *tsdial.Dialer, sys *tsd.Sy
 		// All that isn't on the internet goes to the tailnet, whether that
 		// has a route for it or not.
 		return !isPublic(ip) || routes != nil && routes.hasRoute(ip)
+	}
+}
+
+// refuseForwarding drops packets from the tailnet that aren't for this host. Those
+// for an address that stands for one in an IPv4 network, if this host advertises
+// such routes, would otherwise be passed on by tailscaled itself.
+func refuseForwarding(tun *tstun.Wrapper) {
+	next := tun.PreFilterPacketInboundFromWireGuard
+	tun.PreFilterPacketInboundFromWireGuard = func(p *packet.Parsed, t *tstun.Wrapper) filter.Response {
+		if dst := p.Dst.Addr(); !tsaddr.IsTailscaleIP(dst) || tsaddr.TailscaleViaRange().Contains(dst) {
+			return filter.DropSilently
+		}
+		if next == nil {
+			return filter.Accept
+		}
+		return next(p, t)
 	}
 }
