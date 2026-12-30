@@ -50,7 +50,12 @@ type testTailnet struct {
 
 func newTestTailnet(t *testing.T, name string, derp *tailcfg.DERPMap) *testTailnet {
 	t.Helper()
-	ln, err := net.Listen("tcp", net.JoinHostPort(wanAddr, "0"))
+	return newTestTailnetAt(t, wanAddr, name, derp)
+}
+
+func newTestTailnetAt(t *testing.T, addr, name string, derp *tailcfg.DERPMap) *testTailnet {
+	t.Helper()
+	ln, err := net.Listen("tcp", net.JoinHostPort(addr, "0"))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -13,10 +13,13 @@ import (
 	"io/fs"
 	"net"
 	"os"
+	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"text/tabwriter"
 	"time"
 
@@ -39,7 +42,8 @@ var slotStateFile = func(slot int) string {
 	return filepath.Join(dir, "tailscaled.state")
 }
 
-// slotLogin is the login command on a Linux host.
+// slotLogin is the login command on a Linux host. It gives each tailnet a slot of
+// its own, where upstream's makes slot 0 leave the tailnet that it is in.
 type slotLogin struct {
 	root  *ffcli.Command
 	stock *ffcli.Command // upstream's
@@ -55,6 +59,17 @@ func addSlotLogin(root *ffcli.Command, args []string) *slotLogin {
 	sl.stock = root.Subcommands[i]
 	c := *sl.stock
 	c.ShortUsage = "tailscale login [flags]\ntailscale login status"
+	c.ShortHelp = "Log in to a tailnet, beside those that this machine is in"
+	c.LongHelp = strings.TrimSpace(`
+"tailscale login" logs this machine in to a Tailscale network, and keeps it in
+those that it is in already. Each one has a slot, and this command uses the
+lowest slot without a login. Slot 0 is the main tailnet. To log in again to a
+tailnet that already has a slot, use "tailscale up" for that slot.
+
+"tailscale login --slot=N" logs in to that slot, if nothing is there yet. With
+--slot=0, it adds an account to the main slot and switches to it. "tailscale
+switch" switches back.
+`)
 	c.Exec = sl.login
 	c.Subcommands = []*ffcli.Command{{
 		Name:       "status",
@@ -80,7 +95,186 @@ func (sl *slotLogin) login(ctx context.Context, args []string) error {
 		// The stock command says so only after it has left the tailnet.
 		return fmt.Errorf("tailscale login: unknown subcommand: %s", args[0])
 	}
-	return sl.stock.Exec(ctx, args)
+	if sl.socketGiven() || sl.given && sl.slot == 0 {
+		return sl.stock.Exec(ctx, args)
+	}
+
+	slots := readSlots(ctx)
+	if sl.given {
+		info := slots[sl.slot]
+		used, err := info.used()
+		if err != nil {
+			return sl.cantTell(info.slot, err)
+		}
+		if used {
+			return info.inUseError()
+		}
+		return sl.loginExtraSlot(ctx, info)
+	}
+
+	if !slots[0].running {
+		return slot0Down(ctx)
+	}
+	for i, info := range slots {
+		used, err := info.used()
+		if err != nil {
+			return sl.cantTell(info.slot, err)
+		}
+		if used {
+			continue
+		}
+		if i == 0 {
+			return sl.stock.Exec(ctx, args)
+		}
+		if err := refuseFlagsInSlot(sl.stock.FlagSet, fmt.Sprintf("this login is for slot %d, because the main tailnet has one", i)); err != nil {
+			return err
+		}
+		errf("Logging in to another tailnet, in slot %d. To log in again to one of these instead, press Ctrl-C and use its command:\n", i)
+		for _, info := range slots[:i] {
+			again := info.command("up --force-reauth")
+			if !info.current {
+				again = info.switchCommand(info.logins[0])
+			}
+			errf("  Slot %d, %s: %s\n", info.slot, info.describe(), again)
+		}
+		useSlot(sl.root, info.slot)
+		return sl.loginExtraSlot(ctx, info)
+	}
+	return fmt.Errorf("all %d slots have a login; 'tailscale logout --slot=N' frees one", len(slots))
+}
+
+// slot0Down returns the error for a tailscaled of slot 0 that didn't answer. The
+// stock command would return about the same. But it isn't safe to run that,
+// because what it does first is to leave the tailnet, and tailscaled may answer by
+// now. Only tailscaled can tell whether slot 0 has a login: its state may not be
+// where this command looks, or this user may not be able to read it.
+func slot0Down(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if _, err := localClient.StatusWithoutPeers(ctx); err != nil {
+		return err
+	}
+	return errors.New("the main tailnet's tailscaled didn't answer at first, but now it does; try again")
+}
+
+// cantTell returns the error for a slot that may have a login.
+func (sl *slotLogin) cantTell(slot tsaddr.Slot, err error) error {
+	return sl.suggestRoot(fmt.Errorf("can't tell whether slot %d has a login: %w", slot, err))
+}
+
+// suggestRoot adds to err that root can do what the command tried. For errors
+// from tailscaled, RunWithContext does that.
+func (sl *slotLogin) suggestRoot(err error) error {
+	if os.Geteuid() == 0 || local.IsAccessDeniedError(err) {
+		return err
+	}
+	return fmt.Errorf("%w\n\nUse 'sudo tailscale %s'", err, strings.Join(redactSecretArgs(sl.args), " "))
+}
+
+// redactSecretArgs returns args without the values of secret flags, which nothing
+// should print. Later versions of Tailscale have a function of that name in cli.go.
+func redactSecretArgs(args []string) []string {
+	out := slices.Clone(args)
+	for i := 0; i < len(out); i++ {
+		name, val, hasVal := strings.Cut(out[i], "=")
+		switch strings.TrimLeft(name, "-") {
+		case "auth-key", "client-secret", "id-token":
+		default:
+			continue
+		}
+		if !hasVal && i+1 < len(out) {
+			i++
+			out[i] = "REDACTED"
+		} else if hasVal && !strings.HasPrefix(val, "file:") {
+			out[i] = name + "=REDACTED"
+		}
+	}
+	return out
+}
+
+// loginExtraSlot logs in to a slot that has no login, and that localClient is
+// for. It leaves the slot as it was if that fails.
+//
+// Two logins at the same time can take the same slot. And if this command is killed
+// with SIGKILL, the slot's service goes on running without a login. The next login
+// then uses that slot.
+func (sl *slotLogin) loginExtraSlot(ctx context.Context, info slotInfo) error {
+	ctx, stopNotify := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	defer stopNotify()
+	cleanupCtx := context.WithoutCancel(ctx)
+	slot := info.slot
+	unit := slotUnit(slot)
+
+	started, loggingIn := false, false
+	undo := sync.OnceFunc(func() {
+		if started {
+			if _, err := systemctl(cleanupCtx, "stop", unit); err != nil {
+				errf("%v\n", err)
+			}
+		} else if loggingIn {
+			// Otherwise, the login link would still work.
+			localClient.SwitchToEmptyProfile(cleanupCtx)
+		}
+	})
+	interrupted := func(err error) error {
+		if ctx.Err() != nil {
+			return fmt.Errorf("interrupted; slot %d has no login", slot)
+		}
+		return err
+	}
+
+	if !info.running {
+		state, err := systemctl(ctx, "show", "--property=ActiveState", "--value", unit)
+		if err == nil {
+			started = state == "inactive" || state == "failed"
+			_, err = systemctl(ctx, "start", unit)
+		}
+		if err != nil {
+			if started {
+				systemctl(cleanupCtx, "stop", unit) // or systemd keeps trying
+			}
+			return interrupted(sl.suggestRoot(fmt.Errorf("slot %d needs a tailscaled of its own: %w", slot, err)))
+		}
+		if info, err = awaitSlot(ctx, slot); err != nil {
+			undo()
+			return interrupted(err)
+		}
+		// Its state may not be where this command has looked.
+		used, err := info.used()
+		if err != nil {
+			undo()
+			return sl.cantTell(slot, err)
+		}
+		if used {
+			undo()
+			return info.inUseError()
+		}
+	}
+
+	// The stock command ends the process on some errors.
+	exit := Fatalf
+	defer func() { Fatalf = exit }()
+	Fatalf = func(format string, a ...any) {
+		Fatalf = exit
+		undo()
+		fatalf(format, a...)
+	}
+	loggingIn = true
+	loginErr := sl.stock.Exec(ctx, nil)
+	Fatalf = exit
+
+	if loginErr != nil {
+		if len(readSlot(cleanupCtx, slot).logins) == 0 {
+			undo()
+			return interrupted(loginErr)
+		}
+		// For example, an admin of the tailnet has yet to approve this machine.
+		return fmt.Errorf("slot %d has a login, but isn't connected yet: %w", slot, loginErr)
+	}
+	if out, err := systemctl(ctx, "show", "--property=WantedBy", "--property=RequiredBy", "--value", unit); err == nil && out == "" {
+		errf("Slot %d doesn't start at boot. To change that, run 'sudo systemctl enable tailscaled@%d', or on NixOS, change the configuration.\n", slot, slot)
+	}
+	return nil
 }
 
 func (sl *slotLogin) status(ctx context.Context, args []string) error {
@@ -94,8 +288,14 @@ func (sl *slotLogin) status(ctx context.Context, args []string) error {
 	w := tabwriter.NewWriter(Stdout, 0, 0, 2, ' ', 0)
 	fmt.Fprintf(w, "SLOT\tTAILNET\tACCOUNT\tSTATE\n")
 	var notes []string
+	next := -1
 	for i, info := range slots {
 		used, err := info.used()
+		if next < 0 && err != nil {
+			next = len(slots) // unknown
+		} else if next < 0 && !used {
+			next = i
+		}
 		if sl.given && info.slot != sl.slot {
 			continue
 		}
@@ -130,6 +330,9 @@ func (sl *slotLogin) status(ctx context.Context, args []string) error {
 			errf("Use 'sudo tailscale %s' to see more.\n", strings.Join(sl.args, " "))
 		}
 	}
+	if next < len(slots) && !sl.given && slots[0].running {
+		errf("\n'tailscale login' would use slot %d.\n", next)
+	}
 	return nil
 }
 
@@ -140,6 +343,7 @@ type slotInfo struct {
 	slot    tsaddr.Slot
 	running bool               // whether its tailscaled answers
 	state   string             // of the connection; empty if it isn't running
+	expired bool               // whether the user has to log in again
 	logins  []ipn.LoginProfile // that are saved; the one in use is the first
 	current bool               // whether one is in use
 	err     error              // if anything above may be missing
@@ -160,12 +364,31 @@ func (info slotInfo) tailnet() string {
 	return tailnetName(info.logins[0])
 }
 
+func (info slotInfo) describe() string {
+	state := cmp.Or(info.state, slotNotRunning)
+	if !info.current {
+		state = "not in use"
+	}
+	return fmt.Sprintf("%s (%s, %s)", info.tailnet(), accountName(info.logins[0]), state)
+}
+
 // command returns the command line that runs a subcommand for the slot.
 func (info slotInfo) command(sub string) string {
 	if info.slot == 0 {
 		return "tailscale " + sub
 	}
 	return fmt.Sprintf("tailscale --slot=%d %s", info.slot, sub)
+}
+
+func (info slotInfo) inUseError() error {
+	if !info.current {
+		return fmt.Errorf("slot %d has a login already: %s\nTo use that, run '%s'. To use the slot for another tailnet, run '%s' after that", info.slot, info.describe(), info.switchCommand(info.logins[0]), info.command("logout"))
+	}
+	up := info.command("up")
+	if info.expired {
+		up += " --force-reauth"
+	}
+	return fmt.Errorf("slot %d has a login already: %s\nTo connect it, use '%s'. To use the slot for another tailnet, first use '%s'", info.slot, info.describe(), up, info.command("logout"))
 }
 
 // switchCommand returns the command line that makes the slot use a saved login.
@@ -217,7 +440,7 @@ func readSlot(ctx context.Context, slot tsaddr.Slot) slotInfo {
 		return info
 	}
 	info.running = true
-	info.state = connectionState(st)
+	info.state, info.expired = connectionState(st)
 	current, all, err := lc.ProfileStatus(ctx)
 	if err != nil {
 		// Without the right to change tailscaled, one sees only the login that
@@ -233,22 +456,22 @@ func readSlot(ctx context.Context, slot tsaddr.Slot) slotInfo {
 }
 
 // connectionState returns what a user would call the state of a tailscaled that
-// has a login.
-func connectionState(st *ipnstate.Status) string {
+// has a login, and whether it needs a new one.
+func connectionState(st *ipnstate.Status) (state string, expired bool) {
 	switch st.BackendState {
 	case ipn.Running.String():
-		return "connected"
+		return "connected", false
 	case ipn.Stopped.String():
-		return "stopped"
+		return "stopped", false
 	case ipn.NeedsLogin.String():
 		if self := st.Self; self != nil && self.KeyExpiry != nil && self.KeyExpiry.Before(time.Now()) {
-			return "key expired"
+			return "key expired", true
 		}
-		return "needs login"
+		return "needs login", true
 	case ipn.NeedsMachineAuth.String():
-		return "needs approval"
+		return "needs approval", false
 	}
-	return "connecting"
+	return "connecting", false
 }
 
 // loginFromStatus returns the parts of a login that status has.
@@ -300,4 +523,31 @@ func currentFirst(logins []ipn.LoginProfile, key ipn.StateKey) (_ []ipn.LoginPro
 	}
 	p := logins[i]
 	return slices.Insert(slices.Delete(logins, i, i+1), 0, p), true
+}
+
+var slotStartTimeout = 10 * time.Second // except in tests
+
+// awaitSlot waits until the tailscaled of a slot answers.
+func awaitSlot(ctx context.Context, slot tsaddr.Slot) (slotInfo, error) {
+	for start := time.Now(); time.Since(start) < slotStartTimeout; time.Sleep(100 * time.Millisecond) {
+		if info := readSlot(ctx, slot); info.running || ctx.Err() != nil {
+			return info, ctx.Err()
+		}
+	}
+	return slotInfo{}, fmt.Errorf("the tailscaled of slot %d has started, but doesn't answer at %s", slot, slotSocket(int(slot)))
+}
+
+func slotUnit(slot tsaddr.Slot) string { return fmt.Sprintf("tailscaled@%d.service", slot) }
+
+// systemctl runs a systemctl command, which never asks for a password.
+func systemctl(ctx context.Context, args ...string) (output string, _ error) {
+	out, err := exec.CommandContext(ctx, "systemctl", append([]string{"--no-ask-password"}, args...)...).CombinedOutput()
+	output = strings.TrimSpace(string(out))
+	if err != nil {
+		err = fmt.Errorf("'systemctl %s' failed: %w", strings.Join(args, " "), err)
+		if output != "" {
+			err = fmt.Errorf("%w\n%s", err, output)
+		}
+	}
+	return output, err
 }
