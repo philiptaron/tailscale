@@ -72,7 +72,7 @@ func New(logf logger.Logf, tundev tun.Device, netMon *netmon.Monitor,
 	health *health.Tracker, bus *eventbus.Bus,
 ) (Router, error) {
 	logf = logger.WithPrefix(logf, "router: ")
-	if f, ok := HookNewUserspaceRouter.GetOk(); ok {
+	if f, ok := slotOr(&HookNewSlotRouter, &HookNewUserspaceRouter).GetOk(); ok {
 		return f(NewOpts{
 			Logf:   logf,
 			Tun:    tundev,
@@ -96,7 +96,7 @@ var HookCleanUp feature.Hook[func(_ logger.Logf, _ *netmon.Monitor, ifName strin
 // in case the Tailscale daemon terminated without closing the router.
 // No other state needs to be instantiated before this runs.
 func CleanUp(logf logger.Logf, netMon *netmon.Monitor, interfaceName string) {
-	if f, ok := HookCleanUp.GetOk(); ok {
+	if f, ok := slotOr(&HookSlotCleanUp, &HookCleanUp).GetOk(); ok {
 		f(logf, netMon, interfaceName)
 	}
 }
