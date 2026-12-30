@@ -84,7 +84,7 @@ func (f *fakeSlots) saved(slot int, state string, mode os.FileMode) {
 func (f *fakeSlots) run(args string) string {
 	f.t.Helper()
 	restoreAfterSlot(f.t)
-	freshCommands(f.t)
+	freshCommands()
 	var out bytes.Buffer
 	Stdout, Stderr = &out, &out
 	localClient.Socket = slotSocket(0)

@@ -47,6 +47,7 @@ func applySlot(root *ffcli.Command, args []string) ([]string, error) {
 	if slot > 0 {
 		useSlot(root, slot)
 		refuseInSlot(root)
+		useSlotAddrs(root, args)
 	}
 	return args, nil
 }
@@ -55,6 +56,7 @@ func applySlot(root *ffcli.Command, args []string) ([]string, error) {
 func useSlot(root *ffcli.Command, slot tsaddr.Slot) {
 	localClient.Socket = slotSocket(int(slot))
 	localClient.UseSocketOnly = true
+	localClient.Transport = newSlotTransport(slot, localClient.Socket)
 	nameSlotInOutput(root, slot)
 }
 

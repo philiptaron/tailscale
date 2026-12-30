@@ -353,7 +353,7 @@ func TestSlotRefuses(t *testing.T) {
 				continue // exits, or doesn't ask tailscaled
 			}
 			restoreAfterSlot(t)
-			freshCommands(t)
+			freshCommands()
 			asked.Store(false)
 			err := RunWithContext(context.Background(), argsFor(slot, tt.args))
 			if slot == "1" && tt.wantErr != "" {
@@ -369,11 +369,24 @@ func TestSlotRefuses(t *testing.T) {
 
 // freshCommands undoes the parsing of earlier commands, which is kept in global
 // variables.
-func freshCommands(t *testing.T) {
-	t.Helper()
-	for _, c := range []**ffcli.Command{&upCmd, &loginCmd, &setCmd, &statusCmd} {
-		old := *c
-		old.FlagSet.VisitAll(func(f *flag.Flag) { f.Value.Set(f.DefValue) })
-		tstest.Replace(t, c, &ffcli.Command{Name: old.Name, FlagSet: old.FlagSet, Exec: old.Exec})
-	}
+func freshCommands() {
+	walkCommands(newRootCmd(), func(w cmdWalk) bool {
+		if c := w.Command; len(w.parents) > 0 {
+			if c.FlagSet != nil {
+				c.FlagSet.VisitAll(func(f *flag.Flag) { f.Value.Set(f.DefValue) })
+			}
+			*c = ffcli.Command{
+				Name:        c.Name,
+				ShortUsage:  c.ShortUsage,
+				ShortHelp:   c.ShortHelp,
+				LongHelp:    c.LongHelp,
+				UsageFunc:   c.UsageFunc,
+				FlagSet:     c.FlagSet,
+				Options:     c.Options,
+				Subcommands: c.Subcommands,
+				Exec:        c.Exec,
+			}
+		}
+		return true
+	})
 }
