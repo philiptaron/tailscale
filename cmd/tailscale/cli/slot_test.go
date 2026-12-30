@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"io/fs"
@@ -20,6 +21,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/peterbourgon/ff/v3/ffcli"
 	"tailscale.com/client/local"
 	"tailscale.com/net/tsaddr"
 	"tailscale.com/paths"
@@ -294,5 +296,87 @@ func TestSlotConnectError(t *testing.T) {
 	nameSlotInError(&err)
 	if !errors.Is(err, fs.ErrExist) || !strings.Contains(err.Error(), "'tailscale --slot=3 up'") {
 		t.Errorf("another error for slot 3: %q", err)
+	}
+}
+
+// TestSlotRefuses checks which commands an extra slot refuses, and that slot 0
+// and other commands still reach tailscaled.
+func TestSlotRefuses(t *testing.T) {
+	var asked bool
+	argsFor := fakeTailscaled(t, func(w http.ResponseWriter, r *http.Request) {
+		asked = true
+		http.Error(w, "test tailscaled", http.StatusInternalServerError)
+	})
+
+	const leaveOut = "leave out --slot"
+	for _, tt := range []struct {
+		args    string
+		wantErr string // for slot 1, or empty if it's allowed
+	}{
+		{"exit-node", leaveOut},
+		{"exit-node list", leaveOut},
+		{"exit-node list --filter=x", leaveOut},
+		{"exit-node suggest", leaveOut},
+		{"switch", "'tailscale --slot=1 logout' and then 'tailscale --slot=1 login'"},
+		{"switch other", "'tailscale --slot=1 logout'"},
+		{"switch --list", "'tailscale --slot=1 logout'"},
+		{"switch remove other", "'tailscale --slot=1 logout'"},
+		{"update --yes --dry-run", leaveOut},
+
+		{"up --exit-node=100.64.0.1", leaveOut},
+		{"up --exit-node=auto:any", leaveOut},
+		{"up --exit-node-allow-lan-access", leaveOut},
+		{"up --advertise-routes=10.0.0.0/8", leaveOut},
+		{"up --advertise-exit-node", leaveOut},
+		{"up --advertise-connector", leaveOut},
+		{"up --accept-routes --advertise-connector=true", leaveOut},
+		{"login --exit-node=100.64.0.1", leaveOut},
+		{"login --advertise-routes=10.0.0.0/8", leaveOut},
+		{"set --exit-node=100.64.0.1", leaveOut},
+		{"set --exit-node-allow-lan-access", leaveOut},
+		{"set --advertise-routes=10.0.0.0/8", leaveOut},
+		{"set --advertise-exit-node", leaveOut},
+		{"set --advertise-connector", leaveOut},
+		{"set --webclient", leaveOut},
+
+		{"up", ""},
+		{"up --accept-routes", ""},
+		{"login", ""},
+		{"set --accept-routes", ""},
+		{"set --exit-node=", ""},
+		{"set --exit-node-allow-lan-access=false", ""},
+		{"set --advertise-routes=", ""},
+		{"set --advertise-exit-node=false", ""},
+		{"set --advertise-connector=false", ""},
+		{"set --webclient=false", ""},
+		{"status", ""},
+	} {
+		for _, slot := range []string{"0", "1"} {
+			if cmd, _, _ := strings.Cut(tt.args, " "); slot == "0" && (tt.args == "exit-node" || cmd == "switch" || cmd == "update") {
+				continue // exits, or doesn't ask tailscaled
+			}
+			restoreAfterSlot(t)
+			freshCommands(t)
+			asked = false
+			err := RunWithContext(context.Background(), argsFor(slot, tt.args))
+			if slot == "1" && tt.wantErr != "" {
+				if asked || err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Errorf("slot 1: %q: %v, asked tailscaled: %v; want an error with %q before that", tt.args, err, asked, tt.wantErr)
+				}
+			} else if !asked {
+				t.Errorf("slot %s: %q: %v; want it to ask tailscaled", slot, tt.args, err)
+			}
+		}
+	}
+}
+
+// freshCommands undoes the parsing of earlier commands, which is kept in global
+// variables.
+func freshCommands(t *testing.T) {
+	t.Helper()
+	for _, c := range []**ffcli.Command{&upCmd, &loginCmd, &setCmd, &statusCmd} {
+		old := *c
+		old.FlagSet.VisitAll(func(f *flag.Flag) { f.Value.Set(f.DefValue) })
+		tstest.Replace(t, c, &ffcli.Command{Name: old.Name, FlagSet: old.FlagSet, Exec: old.Exec})
 	}
 }

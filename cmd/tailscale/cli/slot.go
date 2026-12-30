@@ -4,6 +4,7 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -44,8 +45,57 @@ func applySlot(root *ffcli.Command, args []string) ([]string, error) {
 		localClient.Socket = slotSocket(int(slot))
 		localClient.UseSocketOnly = true
 		nameSlotInOutput(root, slot)
+		refuseInSlot(root)
 	}
 	return args, nil
+}
+
+// refuseInSlot makes the commands and flags that an extra slot doesn't support
+// return an error that says what to do instead.
+//
+// This only saves the user from settings that would do nothing. The protection
+// is in the slot's router, which ignores default routes and advertised routes.
+func refuseInSlot(root *ffcli.Command) {
+	const useExitNode = "only the main tailnet can use an exit node; to do that, leave out --slot"
+	flags := []struct{ name, msg string }{
+		{"exit-node", useExitNode},
+		{"exit-node-allow-lan-access", useExitNode},
+		{"advertise-exit-node", "only the main tailnet can offer an exit node; to do that, leave out --slot"},
+		{"advertise-connector", "only the main tailnet can offer an app connector; to do that, leave out --slot"},
+		{"advertise-routes", "only the main tailnet can advertise routes; to do that, leave out --slot"},
+		{"webclient", "only the main tailnet can offer the web interface; to do that, leave out --slot"},
+	}
+	refuse := func(c *ffcli.Command, msg string) {
+		c.Exec = func(context.Context, []string) error { return errors.New(msg) }
+		c.Subcommands = nil
+	}
+	for i, c := range root.Subcommands {
+		c := *c // because the original can be a global variable
+		root.Subcommands[i] = &c
+		switch c.Name {
+		case "exit-node":
+			refuse(&c, useExitNode)
+		case "switch":
+			refuse(&c, "an extra slot has only one account; to use another one, run 'tailscale logout' and then 'tailscale login'")
+		case "update":
+			refuse(&c, "an update is for all tailnets on this host; to do that, leave out --slot")
+		case "up", "login", "set":
+			exec := c.Exec
+			c.Exec = func(ctx context.Context, args []string) error {
+				for _, f := range flags {
+					given := c.FlagSet.Lookup(f.name)
+					if given == nil {
+						continue // Not all commands have all flags.
+					}
+					// Clearing a setting is fine.
+					if v := given.Value.String(); v != "" && v != "false" {
+						return fmt.Errorf("--%s: %s", f.name, f.msg)
+					}
+				}
+				return exec(ctx, args)
+			}
+		}
+	}
 }
 
 // cutSlot removes --slot from args, wherever it stands among the subcommands of
