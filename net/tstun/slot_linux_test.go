@@ -680,6 +680,126 @@ func TestSlotDeviceSetAddrs(t *testing.T) {
 	})
 }
 
+// TestSlotDeviceICMPErrors checks both the errors that the host gets about its
+// packets, and those that it sends about packets from the tailnet.
+func TestSlotDeviceICMPErrors(t *testing.T) {
+	forSlotAddrs(t, func(t *testing.T, a slotAddrs) {
+		d, _ := newTestSlotDevice(t)
+		// icmpError returns an error from src to dst, about a packet.
+		icmpError := func(typ byte, src, dst netip.Addr, about []byte) []byte {
+			return ipPacket(a.icmp, src, dst, slices.Concat([]byte{typ, 0, 0, 0, 0, 0, 5, 0}, about))
+		}
+		types := []byte{3, 11}
+		if a.self.Is6() {
+			types = []byte{1, 2, 3, 4}
+		}
+		data := string(bytes.Repeat([]byte("abc"), 100))
+		type quoted struct {
+			name string
+			sum  int // offset of a checksum that covers the addresses
+			// packet returns the packet that an error is about.
+			packet func(src, dst netip.Addr) []byte
+		}
+		tests := []quoted{
+			{"TCP", 16, func(src, dst netip.Addr) []byte {
+				return ipPacket(ipproto.TCP, src, dst, tcpSegment(1000, 80, tcpACK, data))
+			}},
+			{"UDP", 6, func(src, dst netip.Addr) []byte {
+				return ipPacket(ipproto.UDP, src, dst, udpDatagram(1000, 53, data))
+			}},
+			{"echo", 2, func(src, dst netip.Addr) []byte { return ipPacket(a.icmp, src, dst, a.echo(false)) }},
+			{"later fragment", -1, func(src, dst netip.Addr) []byte { return laterFragment(src, dst, []byte(data)) }},
+			{"unknown protocol", -1, func(src, dst netip.Addr) []byte { return withIPHeader(99, src, dst, []byte(data)) }},
+		}
+		const optionsName = "TCP with IP options"
+		options := bytes.Repeat([]byte{1}, 12) // that do nothing
+		if a.self.Is4() {
+			tests = append(tests,
+				quoted{"first fragment", 6, firstFragment},
+				quoted{optionsName, 16, func(src, dst netip.Addr) []byte {
+					b := slices.Insert(ipPacket(ipproto.TCP, src, dst, tcpSegment(1000, 80, tcpACK, data)), 20, options...)
+					b[0] = 0x45 + byte(len(options)/4)
+					binary.BigEndian.PutUint16(b[2:], uint16(len(b)))
+					b[10], b[11] = 0, 0
+					binary.BigEndian.PutUint16(b[10:], testSum(b[:20+len(options)]))
+					return b
+				}})
+		} else {
+			const fragmentHeaderLen = 8
+			tests = append(tests, quoted{"first fragment", fragmentHeaderLen + 6, firstFragment})
+		}
+		for _, tt := range tests {
+			ipHeaderLen := 20
+			switch {
+			case a.self.Is6():
+				ipHeaderLen = 40
+			case tt.name == optionsName:
+				// The quote must have all of them.
+				ipHeaderLen += len(options)
+			}
+			for _, typ := range types {
+				// Routers quote as much as they like.
+				for n := range len(tt.packet(a.self, a.peer)) + 1 {
+					if n == ipHeaderLen+tt.sum+1 {
+						continue // Half a checksum stays as it is.
+					}
+					var wantOnHost, wantInTailnet [][]byte
+					if n >= ipHeaderLen {
+						wantOnHost = [][]byte{icmpError(typ, a.subnet, a.selfOnHost, tt.packet(a.selfOnHost, a.peerOnHost)[:n])}
+						wantInTailnet = [][]byte{icmpError(typ, a.self, a.peer, tt.packet(a.peer, a.self)[:n])}
+					}
+					what := fmt.Sprintf("type %d about %d bytes of %s", typ, n, tt.name)
+					checkPackets(t, what,
+						fromTailnet(t, d, 0, icmpError(typ, a.subnet, a.self, tt.packet(a.self, a.peer)[:n])),
+						wantOnHost...)
+					checkPackets(t, what+", from the host",
+						fromHost(t, d, 0, icmpError(typ, a.selfOnHost, a.peerOnHost, tt.packet(a.peerOnHost, a.selfOnHost)[:n])),
+						wantInTailnet...)
+				}
+			}
+		}
+
+		about := func(src, dst netip.Addr) []byte {
+			return ipPacket(ipproto.UDP, src, dst, udpDatagram(1000, 53, data))
+		}
+		for _, tt := range []struct {
+			name  string
+			about []byte
+		}{
+			{"a packet to the host", about(a.peer, a.self)},
+			{"a LAN machine's packet", about(a.stranger, a.peer)},
+			{"the translated addresses", about(a.selfOnHost, a.peerOnHost)},
+			{"a packet to slot 2", about(a.self, a.slot2)},
+			{"a packet to itself", about(a.self, netip.IPv6Loopback())},
+			{"a packet to slot 2, as an IPv6 address", about(a.self, netip.AddrFrom16(slotTestAddrs[0].slot2.As16()))},
+			{"a packet to a subnet, as an IPv6 address", about(a.self, netip.AddrFrom16(slotTestAddrs[0].subnet.As16()))},
+			{"no packet", nil},
+			{"junk", bytes.Repeat([]byte{0xff}, 100)},
+		} {
+			checkPackets(t, "error about "+tt.name, fromTailnet(t, d, 0, icmpError(types[0], a.peer, a.self, tt.about)))
+		}
+		for _, tt := range []struct {
+			name  string
+			about []byte
+		}{
+			{"a packet from the host", about(a.selfOnHost, a.peerOnHost)},
+			{"a packet to the LAN", about(a.peerOnHost, a.stranger)},
+			{"a packet from slot 0", about(a.slot0, a.selfOnHost)},
+			{"a packet from slot 2, as an IPv6 address", about(netip.AddrFrom16(slotTestAddrs[0].slot2.As16()), a.selfOnHost)},
+			{"no packet", nil},
+		} {
+			checkPackets(t, "error from the host about "+tt.name, fromHost(t, d, 0, icmpError(types[0], a.selfOnHost, a.peerOnHost, tt.about)))
+		}
+
+		// An error that was damaged on the way must stay invalid.
+		bad := icmpError(types[0], a.peer, a.self, about(a.self, a.peer))
+		bad[len(bad)-1] ^= 1
+		want := icmpError(types[0], a.peerOnHost, a.selfOnHost, about(a.selfOnHost, a.peerOnHost))
+		want[len(want)-1] ^= 1
+		checkPackets(t, "damaged error", fromTailnet(t, d, 0, bad), want)
+	})
+}
+
 func TestSlotDeviceBatches(t *testing.T) {
 	a := slotTestAddrs[0]
 	d, dev := newTestSlotDevice(t)
@@ -728,7 +848,8 @@ func FuzzSlotDevice(f *testing.F) {
 		udp := ipPacket(ipproto.UDP, a.selfOnHost, a.peerOnHost, udpDatagram(1, 2, "hello"))
 		f.Add(udp)
 		f.Add(ipPacket(ipproto.TCP, a.peer, a.self, tcpSegment(1, 2, tcpACK, "hello")))
-		f.Add(ipPacket(a.icmp, a.selfOnHost, a.peerOnHost, a.echo(false)))
+		f.Add(ipPacket(a.icmp, a.selfOnHost, a.peerOnHost, append([]byte{3, 0, 0, 0, 0, 0, 0, 0}, ipPacket(ipproto.UDP, a.peerOnHost, a.selfOnHost, udpDatagram(1, 2, "hello"))...)))
+		f.Add(ipPacket(a.icmp, a.peer, a.self, append([]byte{3, 0, 0, 0, 0, 0, 0, 0}, ipPacket(ipproto.UDP, a.self, a.peer, udpDatagram(1, 2, "hello"))...)))
 		f.Add(laterFragment(a.peer, a.self, []byte("hello")))
 	}
 	f.Fuzz(func(t *testing.T, b []byte) {
