@@ -7,9 +7,11 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -106,6 +108,71 @@ func sysctl(t *testing.T, name, value string) {
 	t.Helper()
 	if err := os.WriteFile("/proc/sys/net/"+name, []byte(value), 0); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// otherHost is another host on a private host's network.
+type otherHost struct {
+	t     *testing.T
+	netns string // path that ip accepts as the name of a network namespace
+}
+
+func newOtherHost(t *testing.T) *otherHost {
+	t.Helper()
+	h := &otherHost{t: t}
+	onOwnThread(t, func() {
+		if err := unix.Unshare(unix.CLONE_NEWNET); err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.Open("/proc/thread-self/ns/net")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { f.Close() })
+		h.netns = fmt.Sprintf("/proc/%d/fd/%d", os.Getpid(), f.Fd())
+		ip(t, "link set lo up")
+	})
+	return h
+}
+
+// do runs f on that host. Files and sockets that f opens stay on it.
+func (h *otherHost) do(f func()) {
+	h.t.Helper()
+	onOwnThread(h.t, func() {
+		fd, err := unix.Open(h.netns, unix.O_RDONLY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			h.t.Fatal(err)
+		}
+		defer unix.Close(fd)
+		if err := unix.Setns(fd, unix.CLONE_NEWNET); err != nil {
+			h.t.Fatal(err)
+		}
+		// Making a TUN device looks at what is in /sys.
+		if err := unix.Unshare(unix.CLONE_NEWNS); err != nil {
+			h.t.Fatal(err)
+		}
+		if err := unix.Mount("sysfs", "/sys", "sysfs", 0, ""); err != nil {
+			h.t.Fatal(err)
+		}
+		f()
+	})
+}
+
+// onOwnThread runs f on a thread that nothing else uses before or after it. It
+// ends the test if f does.
+func onOwnThread(t *testing.T, f func()) {
+	t.Helper()
+	ok := false
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runtime.LockOSThread() // and never unlock it, which ends the thread
+		f()
+		ok = true
+	}()
+	<-done
+	if !ok {
+		t.FailNow()
 	}
 }
 
