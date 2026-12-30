@@ -23,6 +23,7 @@ import (
 
 	"github.com/mdlayher/netlink"
 	"github.com/tailscale/wireguard-go/tun"
+	"go4.org/netipx"
 	"golang.org/x/sys/unix"
 	"tailscale.com/health"
 	"tailscale.com/net/tsaddr"
@@ -55,13 +56,13 @@ func newTestTUN(t *testing.T, name string) tun.Device {
 func newTestSlotRouter(t *testing.T) (*slotRouter, *tstun.SlotDevice) {
 	t.Helper()
 	dev := tstun.NewSlotDevice(t.Logf, 1, newTestTUN(t, tsaddr.Slot(1).InterfaceName()))
-	return newTestSlotRouterFor(t, dev), dev
+	return newTestSlotRouterFor(t, 1, dev), dev
 }
 
-func newTestSlotRouterFor(t *testing.T, dev *tstun.SlotDevice) *slotRouter {
+func newTestSlotRouterFor(t *testing.T, s tsaddr.Slot, dev *tstun.SlotDevice) *slotRouter {
 	t.Helper()
 	bus := eventbustest.NewBus(t)
-	r, err := newSlotRouter(1, router.NewOpts{Logf: t.Logf, Tun: dev, Health: health.NewTracker(bus), Bus: bus})
+	r, err := newSlotRouter(s, router.NewOpts{Logf: t.Logf, Tun: dev, Health: health.NewTracker(bus), Bus: bus})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -468,6 +469,192 @@ func TestSlotRouterRestores(t *testing.T) {
 	waitFor("after the interface went down and up", normal)
 }
 
+// TestSlotRouterLowestWins checks which tailnet gets traffic for the subnet routes
+// that several have: the one in the lowest slot, and slot 0 is the lowest.
+func TestSlotRouterLowestWins(t *testing.T) {
+	if !onPrivateHost(t) {
+		return
+	}
+	ip(t, `
+		link add tailscale0 type dummy
+		link set tailscale0 addrgenmode none up
+		addr add 100.64.1.1/32 dev tailscale0
+		-6 addr add fd7a:115c:a1e0::1:1/128 dev tailscale0 nodad
+		link add lan0 type dummy
+		link set lan0 addrgenmode none up
+		addr add 192.168.1.2/24 dev lan0
+		-6 addr add fd19:1::2/64 dev lan0 nodad
+		route add default via 192.168.1.1
+		-6 route add default via fd19:1::1
+		-4 rule add pref 5270 lookup 52
+		-6 rule add pref 5270 lookup 52`)
+	r1, _ := newTestSlotRouter(t)
+	r2 := newTestSlotRouterFor(t, 2, tstun.NewSlotDevice(t.Logf, 2, newTestTUN(t, "tailscale2")))
+	for _, r := range []*slotRouter{r1, r2} {
+		if err := r.Up(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	manyIn := func(p string, bits int) (ret []netip.Prefix) {
+		n := netip.MustParsePrefix(p)
+		for a := n.Addr(); n.Contains(a); a = netipx.RangeOfPrefix(netip.PrefixFrom(a, bits)).To().Next() {
+			ret = append(ret, netip.PrefixFrom(a, bits))
+		}
+		return ret
+	}
+
+	const reason = " (the main tailnet has its own route)"
+	for _, tt := range []struct {
+		name string
+		// Routes in the table of slot 0, and what slots 1 and 2 get from
+		// their control servers.
+		slot0        string
+		slot1, slot2 []netip.Prefix
+		want         map[string]string // from an address to the interface that it's behind
+		wantStatus   []string          // of slot 1
+	}{
+		{
+			name:  "none",
+			slot1: prefixes("10.0.0.0/8", "fd07::/16"),
+			slot2: prefixes("10.5.0.0/16", "172.20.0.0/16", "fd07:5::/32", "fd20::/16"),
+			want: map[string]string{
+				"10.7.1.1": "tailscale1", "10.5.1.1": "tailscale1", "172.20.1.1": "tailscale2", "192.168.1.9": "lan0", "8.8.8.8": "lan0",
+				"fd07:7::1": "tailscale1", "fd07:5::1": "tailscale1", "fd20::1": "tailscale2", "fd19:1::9": "lan0", "2001:db8::1": "lan0",
+			},
+		},
+		{
+			name:  "narrower",
+			slot0: "10.7.0.0/16 fd07:7::/32",
+			slot1: prefixes("10.0.0.0/8", "fd07::/16"),
+			slot2: prefixes("10.5.0.0/16", "172.20.0.0/16", "fd07:5::/32", "fd20::/16"),
+			want: map[string]string{
+				"10.7.1.1": "tailscale0", "10.5.1.1": "tailscale1", "172.20.1.1": "tailscale2", "10.8.1.1": "tailscale1",
+				"fd07:7::1": "tailscale0", "fd07:5::1": "tailscale1", "fd20::1": "tailscale2", "fd07:8::1": "tailscale1",
+			},
+		},
+		{
+			name:  "equal",
+			slot0: "10.0.0.0/8 fd07::/16",
+			slot1: prefixes("10.0.0.0/8", "fd07::/16"),
+			slot2: prefixes("10.5.0.0/16", "172.20.0.0/16", "fd07:5::/32", "fd20::/16"),
+			want: map[string]string{
+				"10.7.1.1": "tailscale0", "10.5.1.1": "tailscale0", "172.20.1.1": "tailscale2",
+				"fd07:7::1": "tailscale0", "fd07:5::1": "tailscale0", "fd20::1": "tailscale2",
+			},
+			wantStatus: []string{"10.0.0.0/8" + reason, "fd07::/16" + reason},
+		},
+		{
+			name:  "wider",
+			slot0: "10.0.0.0/8 fc00::/7",
+			slot1: prefixes("10.7.0.0/16", "192.168.0.0/16", "fd07:7::/32", "2001:db8:7::/48"),
+			want: map[string]string{
+				"10.7.1.1": "tailscale0", "192.168.7.1": "tailscale1", "192.168.1.9": "lan0",
+				"fd07:7::1": "tailscale0", "2001:db8:7::1": "tailscale1",
+			},
+			wantStatus: []string{"10.7.0.0/16" + reason, "fd07:7::/32" + reason},
+		},
+		{
+			name:  "halves",
+			slot0: "10.7.0.0/16 fd07:7::/32",
+			slot1: prefixes("10.7.0.0/17", "10.7.128.0/17", "fd07:7::/33", "fd07:7:8000::/33"),
+			want: map[string]string{
+				"10.7.1.1": "tailscale0", "10.7.129.1": "tailscale0", "fd07:7::1": "tailscale0", "fd07:7:8000::1": "tailscale0",
+			},
+			wantStatus: []string{"10.7.0.0/17" + reason, "10.7.128.0/17" + reason, "fd07:7::/33" + reason, "fd07:7:8000::/33" + reason},
+		},
+		{
+			name:  "many-small-ones",
+			slot0: "10.7.0.0/16 fd07:7::/32",
+			slot1: slices.Concat(manyIn("10.7.0.0/16", 24), manyIn("fd07:7::/32", 40), prefixes("10.7.1.1/32", "fd07:7::1/128")),
+			want: map[string]string{
+				"10.7.1.1": "tailscale0", "10.7.255.1": "tailscale0", "fd07:7::1": "tailscale0", "fd07:7:ff00::1": "tailscale0",
+			},
+			wantStatus: []string{"10.7.0.0/24" + reason, " more"},
+		},
+		{
+			// Slot 0's exit node also gets the traffic to the LAN, slot 1 or not.
+			name:  "exit-node",
+			slot0: "default 10.7.0.0/16 fd07:7::/32",
+			slot1: prefixes("10.0.0.0/8", "192.168.0.0/16", "fd07::/16", "fd19::/16"),
+			want: map[string]string{
+				"10.5.1.1": "tailscale1", "10.7.1.1": "tailscale0", "192.168.1.9": "tailscale0", "192.168.2.9": "tailscale1", "8.8.8.8": "tailscale0",
+				"fd07:5::1": "tailscale1", "fd07:7::1": "tailscale0", "fd19:1::9": "tailscale0", "fd19:2::9": "tailscale1", "2001:db8::1": "tailscale0",
+			},
+		},
+		{
+			name:  "exit-node-in-halves",
+			slot0: "0.0.0.0/1 128.0.0.0/1 ::/1 8000::/1",
+			slot1: prefixes("10.0.0.0/8", "fd07::/16"),
+			want:  map[string]string{"10.5.1.1": "tailscale1", "8.8.8.8": "tailscale0", "fd07:5::1": "tailscale1", "2001:db8::1": "tailscale0"},
+		},
+		{
+			name:  "exit-node-with-LAN-access",
+			slot0: "default throw=192.168.1.0/24 throw=fd19:1::/64",
+			slot1: prefixes("10.0.0.0/8", "192.168.0.0/16", "192.168.1.0/25", "fd07::/16", "fd19::/16"),
+			want: map[string]string{
+				"10.5.1.1": "tailscale1", "192.168.1.9": "lan0", "192.168.2.9": "tailscale1", "8.8.8.8": "tailscale0",
+				"fd07:5::1": "tailscale1", "fd19:1::9": "lan0", "fd19:2::9": "tailscale1", "2001:db8::1": "tailscale0",
+			},
+			wantStatus: []string{"192.168.1.0/25 (this host has its own route)"},
+		},
+	} {
+		// In one order, slot 0 has its routes first, and in the other, it gets
+		// them while the slots run.
+		for _, order := range []string{"before", "after"} {
+			t.Run(tt.name+"-"+order, func(t *testing.T) {
+				setSlots := func() {
+					for r, routes := range map[*slotRouter][]netip.Prefix{r1: tt.slot1, r2: tt.slot2} {
+						if err := r.Set(&router.Config{LocalAddrs: prefixes("100.64.1.1/32", "fd7a:115c:a1e0::1:1/128"), Routes: routes}); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				if order == "after" {
+					setSlots()
+				}
+				for p := range strings.FieldsSeq(tt.slot0) {
+					dst, isThrow := strings.CutPrefix(p, "throw=")
+					switch {
+					case isThrow:
+						ip(t, "route add throw "+dst+" table 52")
+					case p == "default":
+						ip(t, "-4 route add default dev tailscale0 table 52\n -6 route add default dev tailscale0 table 52")
+					default:
+						ip(t, "route add "+p+" dev tailscale0 table 52")
+					}
+				}
+				if tt.slot0 != "" {
+					defer ip(t, "-4 route flush table 52\n -6 route flush table 52")
+				}
+				if order == "before" {
+					setSlots()
+				}
+				if err := tstest.WaitFor(5*time.Second, func() error {
+					for dst, want := range tt.want {
+						if got := ip(t, "route get "+dst); !strings.Contains(got, " dev "+want+" ") {
+							return fmt.Errorf("%s goes elsewhere than to %s: %s", dst, want, got)
+						}
+					}
+					r1.mu.Lock()
+					defer r1.mu.Unlock()
+					status := strings.Join(r1.health.Strings(), "\n")
+					for _, want := range tt.wantStatus {
+						if !strings.Contains(status, want) {
+							return fmt.Errorf("status shows %q; want %q", status, want)
+						}
+					}
+					if len(tt.wantStatus) == 0 && status != "" {
+						return fmt.Errorf("status shows %q; want nothing", status)
+					}
+					return nil
+				}); err != nil {
+					t.Errorf("%v\n%s", err, hostPolicy(t))
+				}
+			})
+		}
+	}
+}
+
 // TestSlotRouterFailsClosed checks that nothing gets into the slot when the router
 // can't restore what keeps other traffic out, and that it goes on trying.
 func TestSlotRouterFailsClosed(t *testing.T) {
@@ -713,7 +900,7 @@ func TestSlotRouterFailures(t *testing.T) {
 			}
 			return nil
 		}
-		r := newTestSlotRouterFor(t, dev)
+		r := newTestSlotRouterFor(t, 1, dev)
 		r.logf = logger.Discard
 		defer func() {
 			r.Close()
