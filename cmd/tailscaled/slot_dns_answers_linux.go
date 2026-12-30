@@ -14,11 +14,13 @@ import (
 
 	"golang.org/x/net/dns/dnsmessage"
 	"tailscale.com/net/dns/resolver"
+	"tailscale.com/net/tsaddr"
 	"tailscale.com/util/dnsname"
 )
 
 // answerQuery answers a DNS query from this host. In answers that are from the
-// tailnet, it translates the addresses of devices to those that the host sees.
+// tailnet, it translates the addresses of devices to those that the host sees, and
+// removes addresses that aren't for the tailnet to give out.
 //
 // It refuses to look up names that aren't the tailnet's.
 func (d *slotDNS) answerQuery(ctx context.Context, r *resolver.Resolver, q []byte, family string, from netip.AddrPort) (*resolver.Response, error) {
@@ -48,7 +50,7 @@ func (d *slotDNS) answerQuery(ctx context.Context, r *resolver.Resolver, q []byt
 	if err != nil {
 		return nil, err
 	}
-	bs, err := d.toHost(q, res.Bs, family)
+	bs, err := d.toHost(question.Name, q, res.Bs, family)
 	if err != nil {
 		return nil, fmt.Errorf("translating the answer for %v: %w", question.Name, err)
 	}
@@ -67,9 +69,9 @@ func (d *slotDNS) hasName(name dnsmessage.Name) bool {
 	return slices.ContainsFunc(d.accepted, func(d dnsname.FQDN) bool { return d.Contains(fqdn) })
 }
 
-// toHost returns an answer to q, from the tailnet, with the addresses that the
-// host sees.
-func (d *slotDNS) toHost(q, answer []byte, family string) ([]byte, error) {
+// toHost returns an answer to q, a query for name, from the tailnet, with the
+// addresses that the host sees.
+func (d *slotDNS) toHost(name dnsmessage.Name, q, answer []byte, family string) ([]byte, error) {
 	useTCP := func(m *dnsmessage.Message) { m.Truncated = true }
 	if h, err := new(dnsmessage.Parser).Start(answer); err != nil {
 		return nil, err
@@ -83,22 +85,36 @@ func (d *slotDNS) toHost(q, answer []byte, family string) ([]byte, error) {
 		return nil, err
 	}
 	changed := false
-	change := func(old netip.Addr) netip.Addr {
+	change := func(old netip.Addr) (_ netip.Addr, ok bool) {
 		ip := d.slot.ToHost(old)
-		changed = changed || ip != old
-		return ip
-	}
-	for _, r := range slices.Concat(m.Answers, m.Authorities, m.Additionals) {
-		switch b := r.Body.(type) {
-		case *dnsmessage.AResource:
-			b.A = change(netip.AddrFrom4(b.A)).As4()
-		case *dnsmessage.AAAAResource:
-			b.AAAA = change(netip.AddrFrom16(b.AAAA)).As16()
-		case *dnsmessage.SVCBResource:
-			changeHints(b, change)
-		case *dnsmessage.HTTPSResource:
-			changeHints(&b.SVCBResource, change)
+		why := d.whyRefuseAddr(ip)
+		if why != "" {
+			d.logf("refused address %v for %q: %s", old, name.String(), why)
 		}
+		changed = changed || ip != old || why != ""
+		return ip, why == ""
+	}
+	for _, records := range []*[]dnsmessage.Resource{&m.Answers, &m.Authorities, &m.Additionals} {
+		var keep []dnsmessage.Resource
+		for _, r := range *records {
+			ip, ok := netip.Addr{}, true
+			switch b := r.Body.(type) {
+			case *dnsmessage.AResource:
+				ip, ok = change(netip.AddrFrom4(b.A))
+				b.A = ip.As4()
+			case *dnsmessage.AAAAResource:
+				ip, ok = change(netip.AddrFrom16(b.AAAA))
+				b.AAAA = ip.As16()
+			case *dnsmessage.SVCBResource:
+				changeHints(b, change)
+			case *dnsmessage.HTTPSResource:
+				changeHints(&b.SVCBResource, change)
+			}
+			if ok {
+				keep = append(keep, r)
+			}
+		}
+		*records = keep
 	}
 	if !changed {
 		return answer, nil
@@ -113,22 +129,51 @@ func (d *slotDNS) toHost(q, answer []byte, family string) ([]byte, error) {
 	return bs, err
 }
 
-// changeHints changes the addresses in a record for a service.
-func changeHints(r *dnsmessage.SVCBResource, change func(netip.Addr) netip.Addr) {
-	for _, p := range r.Params {
-		size := 0
-		switch p.Key {
-		case dnsmessage.SVCParamIPv4Hint:
-			size = 4
-		case dnsmessage.SVCParamIPv6Hint:
-			size = 16
-		default:
+// whyRefuseAddr returns why a name in the tailnet can't have ip, an address as the
+// host sees it, or an empty string if it can.
+//
+// It can be outside the tailnet. An organization's names may be for networks that
+// this host is in, or that it reaches through the main tailnet. The host's routes
+// decide where connections go.
+func (d *slotDNS) whyRefuseAddr(ip netip.Addr) string {
+	ip = ip.Unmap()
+	if ip.IsUnspecified() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsMulticast() {
+		return "no name has an address like that"
+	}
+	for s := range tsaddr.Slot(tsaddr.MaxSlot + 1) {
+		if s != d.slot && (s.IPv4Range().Contains(ip) || s.IPv6Range().Contains(ip)) {
+			return "it is for another tailnet on this host"
+		}
+	}
+	return ""
+}
+
+// changeHints changes the addresses in a record for a service, and removes those
+// for which change returns false.
+func changeHints(r *dnsmessage.SVCBResource, change func(netip.Addr) (_ netip.Addr, ok bool)) {
+	for _, key := range []dnsmessage.SVCParamKey{dnsmessage.SVCParamIPv4Hint, dnsmessage.SVCParamIPv6Hint} {
+		old, ok := r.GetParam(key)
+		if !ok {
 			continue
 		}
-		for b := range slices.Chunk(p.Value, size) {
-			if ip, ok := netip.AddrFromSlice(b); ok {
-				copy(b, change(ip).AsSlice())
+		size := 4
+		if key == dnsmessage.SVCParamIPv6Hint {
+			size = 16
+		}
+		var keep []byte
+		for b := range slices.Chunk(old, size) {
+			ip, ok := netip.AddrFromSlice(b)
+			if ok {
+				ip, ok = change(ip)
 			}
+			if ok {
+				keep = append(keep, ip.AsSlice()...)
+			}
+		}
+		if len(keep) > 0 {
+			r.SetParam(key, keep)
+		} else {
+			r.DeleteParam(key) // It can't be empty.
 		}
 	}
 }
