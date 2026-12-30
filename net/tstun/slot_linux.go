@@ -215,6 +215,9 @@ func (d *SlotDevice) toTailnet(p *packet.Parsed) bool {
 // mustn't pass.
 func (d *SlotDevice) toHost(p *packet.Parsed) bool {
 	src, dst := p.Src.Addr(), p.Dst.Addr()
+	if isGROProbe(p) {
+		return setAddrs(p, d.slot.ToHost(src), d.slot.ToHost(dst))
+	}
 	self := d.self.Load()
 	own := self.addr(p.IPVersion)
 	if !own.IsValid() {
@@ -299,6 +302,14 @@ func canTranslate(p *packet.Parsed) bool {
 		return p.IPVersion == 6 && (p.IsEchoRequest() || p.IsEchoResponse() || p.IsError())
 	}
 	return false
+}
+
+// isGROProbe reports whether p is one that probeTCPGRO writes, to see whether
+// the kernel supports an optimization. The kernel can't forward it, because its
+// TTL is zero.
+func isGROProbe(p *packet.Parsed) bool {
+	return p.IPVersion == 4 && p.IPProto == ipproto.TCP && p.Buffer()[8] == 0 &&
+		p.Src.Addr() == tsaddr.TailscaleServiceIP() && p.Dst.Addr() == tsaddr.TailscaleServiceIP()
 }
 
 // icmpHeaderLen is the length of the header of an ICMP error. The start of the

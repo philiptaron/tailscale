@@ -20,6 +20,8 @@ import (
 	"tailscale.com/net/tsaddr"
 	"tailscale.com/types/ipproto"
 	"tailscale.com/types/logger"
+	"tailscale.com/util/eventbus/eventbustest"
+	"tailscale.com/util/usermetric"
 )
 
 // slotAddrs are addresses of one IP version, as slot 1 sees them.
@@ -843,6 +845,47 @@ func TestSlotDeviceBatches(t *testing.T) {
 	}
 }
 
+// TestSlotDeviceGRO checks that tailscaled still finds out that the kernel can't
+// combine packets, and can turn that off.
+func TestSlotDeviceGRO(t *testing.T) {
+	for _, tt := range []struct {
+		err  error
+		want []string
+	}{
+		{nil, nil},
+		{unix.EINVAL, []string{"TCP", "UDP"}},
+	} {
+		dev := &slotTestTUN{writeErr: tt.err}
+		// This happens before there is an address.
+		d := NewSlotDevice(t.Logf, 1, dev)
+		w := Wrap(t.Logf, d, new(usermetric.Registry), eventbustest.NewBus(t))
+		w.SetLinkFeaturesPostUp(nil)
+		w.Close()
+		if !slices.Equal(dev.disabled, tt.want) {
+			t.Errorf("if writing returns %v, disabled %v; want %v", tt.err, dev.disabled, tt.want)
+		}
+		if tt.err == nil {
+			if len(dev.writes[0]) != 2 {
+				t.Fatalf("the probe wrote %d packets; want 2", len(dev.writes[0]))
+			}
+			dns := slotTestAddrs[0].dnsOnHost
+			for _, b := range dev.writes[0] {
+				tcp := slices.Clone(b[20:])
+				tcp[16], tcp[17] = 0, 0 // the checksum
+				if want := ipPacket(ipproto.TCP, dns, dns, tcp); !bytes.Equal(b[12:], want[12:]) {
+					t.Errorf("the probe wrote %x; want %x", b, want)
+				}
+			}
+		}
+	}
+
+	// Others can't use the probe's addresses.
+	d, _ := newTestSlotDevice(t)
+	dns := tsaddr.TailscaleServiceIP()
+	checkPackets(t, "a packet like the probe's",
+		fromTailnet(t, d, 0, ipPacket(ipproto.TCP, dns, dns, tcpSegment(1, 1, tcpACK, ""))))
+}
+
 func FuzzSlotDevice(f *testing.F) {
 	for _, a := range slotTestAddrs {
 		udp := ipPacket(ipproto.UDP, a.selfOnHost, a.peerOnHost, udpDatagram(1, 2, "hello"))
@@ -872,6 +915,9 @@ func FuzzSlotDevice(f *testing.F) {
 		}
 		for _, out := range fromTailnet(t, d, 0, bytes.Clone(b)) {
 			src, dst := addrs(out)
+			if src == slotTestAddrs[0].dnsOnHost && dst == src {
+				continue // like the probe
+			}
 			if dst != slotTestAddrs[0].selfOnHost && dst != slotTestAddrs[1].selfOnHost || tsaddr.IsTailscaleIP(src.Unmap()) || !src.IsGlobalUnicast() {
 				t.Errorf("the tailnet sent %v > %v", src, dst)
 			}
