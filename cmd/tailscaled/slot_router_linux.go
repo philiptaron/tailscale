@@ -55,7 +55,7 @@ type slotRouter struct {
 	hidden   map[uint8]map[netip.Prefix]string // accepted, but not used, and why; by address family
 }
 
-func newSlotRouter(s tsaddr.Slot, opts router.NewOpts) (router.Router, error) {
+func newSlotRouter(s tsaddr.Slot, opts router.NewOpts) (*slotRouter, error) {
 	dev, ok := opts.Tun.(*tstun.SlotDevice)
 	if !ok {
 		return nil, fmt.Errorf("unexpected device %T", opts.Tun)
@@ -245,6 +245,13 @@ func (r *slotRouter) hasRoute(ip netip.Addr) bool {
 	return slices.ContainsFunc(r.accepted, func(p netip.Prefix) bool { return p.Contains(ip) })
 }
 
+// isSelf reports whether ip is this host's address in the tailnet.
+func (r *slotRouter) isSelf(ip netip.Addr) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return ip.IsValid() && (ip == r.ip4 || ip == r.ip6)
+}
+
 // checkSoon makes watch look at the host's configuration.
 func (r *slotRouter) checkSoon() {
 	select {
@@ -340,11 +347,9 @@ var unusedRoutes = health.Register(&health.Warnable{
 	Title:    "Some subnet routes aren't used",
 	Severity: health.SeverityLow,
 	Text: func(args health.Args) string {
-		return "This tailnet's subnet routes that aren't used: " + args[unusedRoutesArg]
+		return "This tailnet's subnet routes that aren't used: " + args[unusedArg]
 	},
 })
-
-const unusedRoutesArg health.Arg = "routes"
 
 // reportUnusedLocked updates unusedRoutes. r.mu must be held.
 func (r *slotRouter) reportUnusedLocked() {
@@ -354,18 +359,26 @@ func (r *slotRouter) reportUnusedLocked() {
 			mak.Set(&why, p, reason)
 		}
 	}
+	reportUnused(r.health, unusedRoutes, why, netip.Prefix.Compare)
+}
+
+const unusedArg health.Arg = "unused"
+
+// reportUnused updates w, a warning about settings of the tailnet that the slot
+// doesn't use. The keys of why are those, and the values are the reasons.
+func reportUnused[K comparable](h *health.Tracker, w *health.Warnable, why map[K]string, compare func(a, b K) int) {
 	if len(why) == 0 {
-		r.health.SetHealthy(unusedRoutes)
+		h.SetHealthy(w)
 		return
 	}
 	var list []string
-	for _, p := range slices.SortedFunc(maps.Keys(why), netip.Prefix.Compare) {
-		list = append(list, fmt.Sprintf("%v (%s)", p, why[p]))
+	for _, k := range slices.SortedFunc(maps.Keys(why), compare) {
+		list = append(list, fmt.Sprintf("%v (%s)", k, why[k]))
 	}
 	if n := len(list) - maxListed; n > 0 {
 		list = append(list[:maxListed], fmt.Sprintf("and %d more", n))
 	}
-	r.health.SetUnhealthy(unusedRoutes, health.Args{unusedRoutesArg: strings.Join(list, ", ")})
+	h.SetUnhealthy(w, health.Args{unusedArg: strings.Join(list, ", ")})
 }
 
 func (r *slotRouter) reconcileFamily(conn *rtnl, family uint8) error {

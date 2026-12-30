@@ -67,7 +67,7 @@ func newTestSlotRouterFor(t *testing.T, s tsaddr.Slot, dev *tstun.SlotDevice) *s
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { r.Close() })
-	return r.(*slotRouter)
+	return r
 }
 
 // slotAddrs lists the addresses of a slot's interface, except those that the
