@@ -359,7 +359,9 @@ func (d *testDaemon) ask(t *testing.T, network string, dst netip.Addr, timeout t
 	defer c.Close()
 	c.SetDeadline(time.Now().Add(timeout))
 	if network == "udp" {
-		c.Write([]byte("who?"))
+		// The LocalAPI passes this on as a stream, and may make two datagrams of
+		// anything longer.
+		c.Write([]byte("?"))
 	}
 	buf := make([]byte, 100)
 	size, err := c.Read(buf)
