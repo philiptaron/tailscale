@@ -288,24 +288,37 @@ func TestSlotRouter(t *testing.T) {
 	}
 }
 
-func TestLogEach(t *testing.T) {
+func TestLogList(t *testing.T) {
 	var got []string
 	logf := func(format string, args ...any) { got = append(got, fmt.Sprintf(format, args...)) }
 	var many []int
 	for i := range 5000 {
 		many = append(many, i)
 	}
-	logEach(logf, "has", newIn(many[1:], []int{2, 5000}))
-	if len(got) != maxListed+1 || got[0] != "has 1" || got[1] != "has 3" || got[maxListed] != fmt.Sprintf("has: and %d more", 4998-maxListed) {
-		t.Errorf("for many: %q", got)
+	logList(logf, "has", nil)
+	logList(logf, "has", newIn(many[1:5], []int{2, 5000}))
+	if want := []string{"has: 1, 3, 4"}; !slices.Equal(got, want) {
+		t.Errorf("logged %q; want %q", got, want)
 	}
 	got = nil
-	logEach(logf, "has", newIn(many[:maxListed], nil))
-	if len(got) != maxListed || got[0] != "has 0" {
-		t.Errorf("for as many as there can be: %q", got)
+	logList(logf, "has", newIn(many, nil))
+	logList(logf, "has", newIn(many[:maxInLog], nil))
+	if len(got) != 2 || !strings.HasSuffix(got[0], fmt.Sprintf(" %d, and %d more", maxInLog-1, 5000-maxInLog)) || !strings.HasSuffix(got[1], fmt.Sprintf(" %d", maxInLog-1)) {
+		t.Errorf("for many: %q", got)
 	}
+
+	// tailscaled logs through one of these.
+	got = nil
+	limited := logger.RateLimitedFn(logf, 5*time.Second, 5, 100)
+	for i := range 20 {
+		logList(limited, fmt.Sprintf("kind %d", i), []string{"a", "b"})
+	}
+	if len(got) != 20 {
+		t.Errorf("of a line for each of 20 kinds, these were logged: %q", got)
+	}
+
 	got = newReasons(map[string]string{"b": "new", "a": "new", "c": "old", "d": "changed"}, map[string]string{"c": "old", "d": "old", "e": "old"}, strings.Compare)
-	if want := []string{"a: new", "b: new", "d: changed"}; !slices.Equal(got, want) {
+	if want := []string{"a (new)", "b (new)", "d (changed)"}; !slices.Equal(got, want) {
 		t.Errorf("new reasons are %q; want %q", got, want)
 	}
 }

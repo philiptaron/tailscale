@@ -210,9 +210,9 @@ func (d *slotDNS) filterConfig(cfg dns.Config) dns.Config {
 		}
 	}
 
-	logEach(d.logf, "accepted DNS domain", newIn(accepted, d.accepted))
-	logEach(d.logf, "no longer has DNS domain", newIn(d.accepted, accepted))
-	logEach(d.logf, "refused", newReasons(refused, d.refused, strings.Compare))
+	logList(d.logf, "accepted DNS domains", newIn(accepted, d.accepted))
+	logList(d.logf, "no longer has DNS domains", newIn(d.accepted, accepted))
+	logList(d.logf, "refused DNS settings", newReasons(refused, d.refused, strings.Compare))
 	d.accepted, d.refused = accepted, refused
 	reportUnused(d.health, unusedDNS, refused, strings.Compare)
 	return ret
