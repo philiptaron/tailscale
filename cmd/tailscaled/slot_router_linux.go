@@ -237,6 +237,13 @@ func (r *slotRouter) Close() error {
 	return err
 }
 
+// hasRoute reports whether the slot has accepted a subnet route for ip.
+func (r *slotRouter) hasRoute(ip netip.Addr) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.ContainsFunc(r.accepted, func(p netip.Prefix) bool { return p.Contains(ip) })
+}
+
 // checkSoon makes watch look at the host's configuration.
 func (r *slotRouter) checkSoon() {
 	select {

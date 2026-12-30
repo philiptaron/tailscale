@@ -67,5 +67,9 @@ func newNetstack(logf logger.Logf, sys *tsd.System, onlyNetstack bool) (tsd.Nets
 		}
 	}
 
+	if slot > 0 {
+		setUpSlotNetstack(ns, dialer, sys)
+	}
+
 	return ns, nil
 }
