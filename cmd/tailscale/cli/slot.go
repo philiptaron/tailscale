@@ -47,7 +47,7 @@ func applySlot(root *ffcli.Command, args []string) ([]string, error) {
 	if slot > 0 {
 		useSlot(root, slot)
 		refuseInSlot(root)
-		useSlotAddrs(root, args)
+		useSlotAddrs(root, slot, args)
 	}
 	return args, nil
 }
