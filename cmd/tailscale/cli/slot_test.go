@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/peterbourgon/ff/v3/ffcli"
@@ -302,9 +303,9 @@ func TestSlotConnectError(t *testing.T) {
 // TestSlotRefuses checks which commands an extra slot refuses, and that slot 0
 // and other commands still reach tailscaled.
 func TestSlotRefuses(t *testing.T) {
-	var asked bool
+	var asked atomic.Bool
 	argsFor := fakeTailscaled(t, func(w http.ResponseWriter, r *http.Request) {
-		asked = true
+		asked.Store(true)
 		http.Error(w, "test tailscaled", http.StatusInternalServerError)
 	})
 
@@ -353,13 +354,13 @@ func TestSlotRefuses(t *testing.T) {
 			}
 			restoreAfterSlot(t)
 			freshCommands(t)
-			asked = false
+			asked.Store(false)
 			err := RunWithContext(context.Background(), argsFor(slot, tt.args))
 			if slot == "1" && tt.wantErr != "" {
-				if asked || err == nil || !strings.Contains(err.Error(), tt.wantErr) {
-					t.Errorf("slot 1: %q: %v, asked tailscaled: %v; want an error with %q before that", tt.args, err, asked, tt.wantErr)
+				if asked.Load() || err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Errorf("slot 1: %q: %v, asked tailscaled: %v; want an error with %q before that", tt.args, err, asked.Load(), tt.wantErr)
 				}
-			} else if !asked {
+			} else if !asked.Load() {
 				t.Errorf("slot %s: %q: %v; want it to ask tailscaled", slot, tt.args, err)
 			}
 		}

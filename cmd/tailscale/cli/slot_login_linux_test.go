@@ -17,6 +17,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"tailscale.com/ipn"
 	"tailscale.com/tailcfg"
@@ -219,7 +220,7 @@ func TestLoginStatusSlot0Stopped(t *testing.T) {
 		tt.file()
 		got := f.run("login status")
 		row := regexp.MustCompile("(?m)^0 +" + strings.ReplaceAll(regexp.QuoteMeta(tt.row), "  ", " +") + "$")
-		if !row.MatchString(got) || !strings.Contains(got, tt.note) || strings.Contains(got, "about slot 0") != (tt.note != "") {
+		if !row.MatchString(got) || !strings.Contains(got, tt.note) || strings.Contains(got, "about slot 0") != (tt.note != "") || strings.Contains(got, "would use") {
 			t.Errorf("%s: login status printed\n%s\nwant %q and %q", tt.name, got, tt.row, tt.note)
 		}
 	}
@@ -250,5 +251,126 @@ func TestLoginUnknownWord(t *testing.T) {
 		if got := f.run(args); !strings.Contains(got, "error: tailscale login") || len(f.changes) > 0 {
 			t.Errorf("%s printed\n%s\nand did %q", args, got, f.changes)
 		}
+	}
+}
+
+// TestLoginWithoutRights checks that login changes nothing if it can't tell what a
+// slot has, or can't start its service.
+func TestLoginWithoutRights(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read all files")
+	}
+	for _, tt := range []struct {
+		name  string
+		slots func(*fakeSlots)
+		want  []string
+	}{
+		{
+			"slot-0-hidden",
+			func(f *fakeSlots) { f.running(0, freeStatus, nil) },
+			[]string{"can't tell whether slot 0 has a login: ", "Use 'sudo tailscale login'."},
+		},
+		{
+			"slot-1-hidden",
+			func(f *fakeSlots) {
+				f.running(0, runningStatus, nil)
+				f.saved(1, testState(f.t), 0)
+			},
+			[]string{"can't tell whether slot 1 has a login: ", "permission denied", "Use 'sudo tailscale login'"},
+		},
+		{
+			"slot-2-hidden",
+			func(f *fakeSlots) {
+				f.running(0, stoppedStatus, nil)
+				f.running(1, runningStatus, nil)
+				f.running(2, freeStatus, nil)
+			},
+			[]string{"can't tell whether slot 2 has a login: ", "Use 'sudo tailscale login'."},
+		},
+		{
+			"no-systemctl",
+			func(f *fakeSlots) { f.running(0, runningStatus, nil) },
+			[]string{"slot 1 needs a tailscaled of its own: ", "Use 'sudo tailscale --slot=1 login'"},
+		},
+		{
+			"slot-1-not-in-use",
+			func(f *fakeSlots) {
+				f.running(0, runningStatus, nil)
+				f.running(1, freeStatus, []ipn.LoginProfile{testLogin("a", "work.ts.net", "alice", "")})
+			},
+			[]string{"  Slot 1, work.ts.net (alice, not in use): tailscale --slot=1 switch a\n"},
+		},
+		{
+			"slot-0-down",
+			func(f *fakeSlots) {},
+			[]string{"Failed to connect to local Tailscale daemon"},
+		},
+		{
+			"slot-0-down-with-login",
+			func(f *fakeSlots) { f.saved(0, testState(f.t, testLogin("a", "main.ts.net", "alice", "")), 0600) },
+			[]string{"Failed to connect to local Tailscale daemon"},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newFakeSlots(t)
+			tt.slots(f)
+			got := f.run("login")
+			for _, want := range append(tt.want, "error: ") {
+				if !strings.Contains(got, want) {
+					t.Errorf("login printed\n%s\nwant %q", got, want)
+				}
+			}
+			if len(f.changes) > 0 {
+				t.Errorf("login did %q", f.changes)
+			}
+			// This would make slot 0 leave its tailnet.
+			if strings.Contains(got, "login --slot=0") {
+				t.Errorf("login printed\n%s\nwant nothing about --slot=0", got)
+			}
+		})
+	}
+}
+
+// TestLoginLeavesServiceRunning checks that login doesn't stop a service that it
+// hasn't started, even if that doesn't work.
+func TestLoginLeavesServiceRunning(t *testing.T) {
+	f := newFakeSlots(t)
+	f.running(0, runningStatus, nil)
+	tstest.Replace(t, &slotStartTimeout, 10*time.Millisecond)
+	for _, tt := range []struct{ state, want string }{
+		{"active", "show start"},
+		{"activating", "show start"},
+		{"inactive", "show start stop"},
+		{"failed", "show start stop"},
+	} {
+		calls := filepath.Join(f.dir, "calls")
+		script := fmt.Sprintf("#!/bin/sh\necho $2 >>%s\n[ $2 != show ] || echo %s\n", calls, tt.state)
+		if err := os.WriteFile(filepath.Join(f.dir, "systemctl"), []byte(script), 0755); err != nil {
+			t.Fatal(err)
+		}
+		out := f.run("login")
+		b, err := os.ReadFile(calls)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(strings.Fields(string(b)), " "); got != tt.want || !strings.Contains(out, "the tailscaled of slot 1 has started, but doesn't answer") {
+			t.Errorf("%s: login printed\n%s\nand did %q; want %q", tt.state, out, got, tt.want)
+		}
+		os.Remove(calls)
+	}
+}
+
+func TestLoginAllSlotsUsed(t *testing.T) {
+	f := newFakeSlots(t)
+	f.running(0, runningStatus, nil)
+	for slot := 1; slot < 64; slot++ {
+		f.saved(slot, testState(t, testLogin("a", fmt.Sprintf("t%d.ts.net", slot), "alice@example.com", "")), 0600)
+	}
+	if got := f.run("login"); !strings.Contains(got, "all 64 slots have a login") {
+		t.Errorf("login printed\n%s", got)
+	}
+	os.Remove(slotStateFile(63))
+	if got := f.run("login"); !strings.Contains(got, "in slot 63.") || !strings.Contains(got, "Slot 62, t62.ts.net (") {
+		t.Errorf("login printed\n%s\nwant it to use slot 63", got)
 	}
 }

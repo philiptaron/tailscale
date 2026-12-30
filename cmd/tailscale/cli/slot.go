@@ -6,6 +6,7 @@ package cli
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"log"
@@ -44,12 +45,17 @@ func applySlot(root *ffcli.Command, args []string) ([]string, error) {
 		slot, args = cutSlotForCompletion(root, args)
 	}
 	if slot > 0 {
-		localClient.Socket = slotSocket(int(slot))
-		localClient.UseSocketOnly = true
-		nameSlotInOutput(root, slot)
+		useSlot(root, slot)
 		refuseInSlot(root)
 	}
 	return args, nil
+}
+
+// useSlot makes the command that is running be about an extra slot.
+func useSlot(root *ffcli.Command, slot tsaddr.Slot) {
+	localClient.Socket = slotSocket(int(slot))
+	localClient.UseSocketOnly = true
+	nameSlotInOutput(root, slot)
 }
 
 // refuseInSlot makes the commands and flags that an extra slot doesn't support
@@ -58,15 +64,7 @@ func applySlot(root *ffcli.Command, args []string) ([]string, error) {
 // This only saves the user from settings that would do nothing. The protection
 // is in the slot's router, which ignores default routes and advertised routes.
 func refuseInSlot(root *ffcli.Command) {
-	const useExitNode = "only the main tailnet can use an exit node; to do that, leave out --slot"
-	flags := []struct{ name, msg string }{
-		{"exit-node", useExitNode},
-		{"exit-node-allow-lan-access", useExitNode},
-		{"advertise-exit-node", "only the main tailnet can offer an exit node; to do that, leave out --slot"},
-		{"advertise-connector", "only the main tailnet can offer an app connector; to do that, leave out --slot"},
-		{"advertise-routes", "only the main tailnet can advertise routes; to do that, leave out --slot"},
-		{"webclient", "only the main tailnet can offer the web interface; to do that, leave out --slot"},
-	}
+	const leaveOut = "to do that, leave out --slot"
 	refuse := func(c *ffcli.Command, msg string) {
 		c.Exec = func(context.Context, []string) error { return errors.New(msg) }
 		c.Subcommands = nil
@@ -76,7 +74,7 @@ func refuseInSlot(root *ffcli.Command) {
 		root.Subcommands[i] = &c
 		switch c.Name {
 		case "exit-node":
-			refuse(&c, useExitNode)
+			refuse(&c, "only the main tailnet can use an exit node; "+leaveOut)
 		case "switch":
 			// Without this, a slot that doesn't use its login could neither
 			// connect nor be freed. Logging out needs the login in use.
@@ -97,20 +95,36 @@ func refuseInSlot(root *ffcli.Command) {
 		case "up", "login", "set":
 			exec := c.Exec
 			c.Exec = func(ctx context.Context, args []string) error {
-				for _, f := range flags {
-					given := c.FlagSet.Lookup(f.name)
-					if given == nil {
-						continue // Not all commands have all flags.
-					}
-					// Clearing a setting is fine.
-					if v := given.Value.String(); v != "" && v != "false" {
-						return fmt.Errorf("--%s: %s", f.name, f.msg)
-					}
+				if err := refuseFlagsInSlot(c.FlagSet, leaveOut); err != nil {
+					return err
 				}
 				return exec(ctx, args)
 			}
 		}
 	}
+}
+
+// refuseFlagsInSlot returns an error if a flag that an extra slot doesn't support
+// was given. The advice is what to do about it.
+func refuseFlagsInSlot(fs *flag.FlagSet, advice string) error {
+	for _, f := range []struct{ name, use string }{
+		{"exit-node", "use an exit node"},
+		{"exit-node-allow-lan-access", "use an exit node"},
+		{"advertise-exit-node", "offer an exit node"},
+		{"advertise-connector", "offer an app connector"},
+		{"advertise-routes", "advertise routes"},
+		{"webclient", "offer the web interface"},
+	} {
+		given := fs.Lookup(f.name)
+		if given == nil {
+			continue // Not all commands have all flags.
+		}
+		// Clearing a setting is fine.
+		if v := given.Value.String(); v != "" && v != "false" {
+			return fmt.Errorf("--%s: only the main tailnet can %s; %s", f.name, f.use, advice)
+		}
+	}
+	return nil
 }
 
 // cutSlot removes --slot from args, wherever it stands among the subcommands of
