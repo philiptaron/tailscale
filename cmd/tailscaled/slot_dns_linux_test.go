@@ -8,13 +8,17 @@ package main
 import (
 	"fmt"
 	"maps"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"tailscale.com/health"
+	"tailscale.com/ipn/localapi"
 	"tailscale.com/net/dns"
 	"tailscale.com/net/netmon"
 	"tailscale.com/net/tsdial"
@@ -166,6 +170,52 @@ func TestSlotDNSDomains(t *testing.T) {
 				t.Errorf("warning is %v", warned)
 			}
 		})
+	}
+}
+
+// unlockedWriter is an [http.ResponseWriter] that fails the test if mu is locked
+// during a write, which can take as long as the client wants.
+type unlockedWriter struct {
+	t *testing.T
+	http.ResponseWriter
+	mu *sync.Mutex
+}
+
+func (w unlockedWriter) Write(p []byte) (int, error) {
+	if !w.mu.TryLock() {
+		w.t.Error("the answer is written with the lock held")
+	} else {
+		w.mu.Unlock()
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+// TestSlotDNSUse checks what "tailscale dns status" gets to know.
+func TestSlotDNSUse(t *testing.T) {
+	d := newTestSlotDNS(t, "host.work.ts.net.")
+	get := func(permitRead bool) (status int, body string) {
+		w := httptest.NewRecorder()
+		d.serveUse(&localapi.Handler{PermitRead: permitRead}, unlockedWriter{t, w, &d.mu}, httptest.NewRequest("GET", "/localapi/v0/slot-dns", nil))
+		return w.Code, strings.TrimSpace(w.Body.String())
+	}
+	want := func(want string) {
+		t.Helper()
+		if status, got := get(true); status != http.StatusOK || got != want {
+			t.Errorf("got status %d, %s\nwant %s", status, got, want)
+		}
+	}
+	want(`{"Domains":[],"NotUsed":null}`)
+	d.filterConfig(dns.Config{Routes: map[dnsname.FQDN][]*dnstype.Resolver{
+		"work.ts.net.":  nil,
+		"corp.example.": resolvers("10.1.1.1", "192.168.1.1"),
+		"com.":          resolvers("10.1.1.1"),
+	}})
+	want(`{"Domains":["corp.example","work.ts.net"],"NotUsed":[` +
+		`"DNS server 192.168.1.1 for corp.example (the tailnet has no route to it that is used)","com (it is a top-level domain)"]}`)
+	d.filterConfig(dns.Config{})
+	want(`{"Domains":[],"NotUsed":null}`)
+	if status, _ := get(false); status != http.StatusForbidden {
+		t.Errorf("without rights, the status is %d", status)
 	}
 }
 
