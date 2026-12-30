@@ -80,6 +80,16 @@ func useSlot(s tsaddr.Slot) error {
 	if args.cleanUp {
 		return nil
 	}
+
+	// "systemctl status" shows these messages. Some suggest a command.
+	if status, ok := feature.HookSystemdStatus.GetOk(); ok {
+		// Set doesn't replace a hook, so clear it first.
+		feature.HookSystemdStatus = feature.Hook[func(string, ...any)]{}
+		feature.HookSystemdStatus.Set(func(format string, args ...any) {
+			status("%s", strings.ReplaceAll(fmt.Sprintf(format, args...), "'tailscale ", fmt.Sprintf("'tailscale --slot=%d ", s)))
+		})
+	}
+
 	if err := checkSlotFeatures(feature.Registered()); err != nil {
 		return err
 	}
