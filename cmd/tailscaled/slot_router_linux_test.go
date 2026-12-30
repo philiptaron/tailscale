@@ -1,0 +1,482 @@
+// Copyright (c) Tailscale Inc & contributors
+// SPDX-License-Identifier: BSD-3-Clause
+
+//go:build !android && !ts_omit_netstack && !ts_omit_osrouter
+
+package main
+
+import (
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"os"
+	"os/exec"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/mdlayher/netlink"
+	"github.com/tailscale/wireguard-go/tun"
+	"golang.org/x/sys/unix"
+	"tailscale.com/health"
+	"tailscale.com/net/tsaddr"
+	"tailscale.com/net/tstun"
+	"tailscale.com/types/logger"
+	"tailscale.com/types/preftype"
+	"tailscale.com/util/eventbus/eventbustest"
+	"tailscale.com/wgengine/router"
+)
+
+// newTestTUN makes a network interface with a queue of packets, like
+// tailscaled's.
+func newTestTUN(t *testing.T, name string) tun.Device {
+	t.Helper()
+	dev, _, err := tstun.New(t.Logf, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { dev.Close() })
+	go func() {
+		for range dev.Events() {
+		}
+	}()
+	return dev
+}
+
+// newTestSlotRouter returns a router for slot 1 and the device that it controls.
+func newTestSlotRouter(t *testing.T) (*slotRouter, *tstun.SlotDevice) {
+	t.Helper()
+	dev := tstun.NewSlotDevice(t.Logf, 1, newTestTUN(t, tsaddr.Slot(1).InterfaceName()))
+	return newTestSlotRouterFor(t, dev), dev
+}
+
+func newTestSlotRouterFor(t *testing.T, dev *tstun.SlotDevice) *slotRouter {
+	t.Helper()
+	bus := eventbustest.NewBus(t)
+	r, err := newSlotRouter(1, router.NewOpts{Logf: t.Logf, Tun: dev, Health: health.NewTracker(bus), Bus: bus})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { r.Close() })
+	return r.(*slotRouter)
+}
+
+// slotAddrs lists the addresses of a slot's interface, except those that the
+// kernel makes by itself.
+func slotAddresses(t *testing.T, ifName string) (ret []string) {
+	t.Helper()
+	iface, err := net.InterfaceByName(ifName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addrs, err := iface.Addrs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range addrs {
+		if !strings.HasPrefix(a.String(), "fe80:") {
+			ret = append(ret, a.String())
+		}
+	}
+	slices.Sort(ret)
+	return ret
+}
+
+// slotPolicy lists the policy rules and routes of slot 1.
+func slotPolicy(t *testing.T) string {
+	t.Helper()
+	var ret strings.Builder
+	for _, family := range []string{"-4", "-6"} {
+		for line := range strings.Lines(ip(t, family+" -N -d rule show")) {
+			pref, _, _ := strings.Cut(line, ":")
+			if slices.Contains([]string{"3901", "4001", "4101"}, pref) && strings.Contains(line, " proto 2") {
+				ret.WriteString(strings.Join(strings.Fields(line), " ") + "\n")
+			}
+		}
+		out, _ := exec.Command(ipCommand, family, "-N", "-d", "route", "show", "table", "4001").Output()
+		for line := range strings.Lines(string(out)) {
+			// The rest are defaults, which differ between versions.
+			line, _, _ = strings.Cut(strings.Join(strings.Fields(line), " "), " metric ")
+			line, _, _ = strings.Cut(line, " scope ")
+			for _, typ := range []struct{ number, name string }{{"1 ", ""}, {"9 ", "throw "}} {
+				if rest, ok := strings.CutPrefix(line, typ.number); ok {
+					line = typ.name + rest
+					break
+				}
+			}
+			ret.WriteString(line + "\n")
+		}
+	}
+	return ret.String()
+}
+
+// lines returns the non-empty lines of s without the space around them.
+func lines(s string) string {
+	var ret strings.Builder
+	for line := range strings.Lines(s) {
+		if line = strings.TrimSpace(line); line != "" {
+			ret.WriteString(line + "\n")
+		}
+	}
+	return ret.String()
+}
+
+const (
+	slotRules4 = `
+		3901: from all iif tailscale0 goto 4101 proto 2
+		4001: from all fwmark 0/0xff0000 lookup 4001 proto 2
+		4101: from all nop proto 2`
+	slotRules6 = slotRules4
+)
+
+func TestSlotRouter(t *testing.T) {
+	if !onPrivateHost(t) {
+		return
+	}
+	addSlot0Firewall(t)
+	addOthersPolicy(t)
+	ip(t, `
+		link add lan0 type dummy
+		link set lan0 addrgenmode none up
+		addr add 10.1.0.1/16 dev lan0
+		-6 addr add fd00:1:1::1/64 dev lan0 nodad
+		-4 route add default via 10.2.0.1 dev lan0 onlink
+		-6 route add default via fd00:1:2::1 dev lan0 onlink`)
+	if err := os.WriteFile("/etc/resolv.conf", []byte("nameserver 10.9.0.53\nnameserver fd00:1:9::53\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	r, dev := newTestSlotRouter(t)
+	before, firewall := hostPolicy(t), firewallChains(t)
+	settings := func() string {
+		var ret []byte
+		for _, name := range []string{"ipv4/ip_forward", "ipv4/conf/all/rp_filter", "ipv4/conf/tailscale1/rp_filter", "ipv4/conf/all/src_valid_mark", "ipv6/conf/all/forwarding"} {
+			b, err := os.ReadFile("/proc/sys/net/" + name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ret = append(ret, b...)
+		}
+		return string(ret)
+	}
+	kernelSettings := settings()
+	// Left by a tailscaled that crashed, perhaps of another version.
+	addSlot1Policy(t)
+	ip(t, `
+		-4 rule add pref 4001 lookup main protocol kernel
+		-6 rule add pref 4001 lookup main protocol kernel`)
+
+	check := func(what, policy string, addrs ...string) {
+		t.Helper()
+		if got, want := slotPolicy(t), lines(policy); got != want {
+			t.Errorf("%s: rules and routes:\n%s\nwant:\n%s", what, got, want)
+		}
+		if got := slotAddresses(t, "tailscale1"); !slices.Equal(got, addrs) {
+			t.Errorf("%s: addresses %q; want %q", what, got, addrs)
+		}
+		if got := firewallChains(t); got != firewall {
+			t.Errorf("%s: firewall:\n%s\nwant:\n%s", what, got, firewall)
+		}
+		if got := settings(); got != kernelSettings {
+			t.Errorf("%s: kernel settings %q; want %q", what, got, kernelSettings)
+		}
+	}
+	const own4, own6 = "240.0.0.0/10 dev tailscale1 proto 2\n", "fd7a:115c:a201::/48 dev tailscale1 proto 2\n"
+	none := slotRules4 + "\n" + own4 + slotRules6 + "\n" + own6
+	if err := r.Up(); err != nil {
+		t.Fatal(err)
+	}
+	check("up", none)
+
+	set := func(cfg *router.Config) {
+		t.Helper()
+		if err := r.Set(cfg); err != nil {
+			t.Errorf("Set(%+v): %v", cfg, err)
+		}
+	}
+	set(nil)
+	check("no configuration", none)
+
+	set(&router.Config{
+		LocalAddrs: prefixes("100.64.1.1/32", "fd7a:115c:a1e0::1:1/128"),
+		Routes: prefixes("100.64.1.2/32", "fd7a:115c:a1e0::1:2/128", "100.100.100.100/32",
+			"10.0.0.0/8", "10.1.2.0/24", "8.8.8.0/24", "fd00:1::/32", "fd00:1:1::1/128"),
+	})
+	check("addresses and routes", slotRules4+`
+		8.8.8.0/24 dev tailscale1 proto 2
+		10.0.0.0/8 dev tailscale1 proto 2
+		throw 10.1.0.0/16 proto 2
+		throw 10.2.0.1 proto 2
+		throw 10.9.0.53 proto 2
+		240.0.0.0/10 dev tailscale1 proto 2`+slotRules6+`
+		throw fd00:1:1::/64 dev lo proto 2
+		throw fd00:1:2::1 dev lo proto 2
+		throw fd00:1:9::53 dev lo proto 2
+		fd00:1::/32 dev tailscale1 proto 2
+		fd7a:115c:a201::/48 dev tailscale1 proto 2`,
+		"240.0.1.1/32", "fd7a:115c:a201::1:1/128")
+	// If a new route of the host has only a gateway, the kernel finds the
+	// interface.
+	for _, route := range []string{"-4 route %s 198.18.0.0/15 via 10.1.0.2", "-6 route %s 2001:db8::/32 via fd00:1:1::2"} {
+		ip(t, fmt.Sprintf(route, "add"))
+		if got := ip(t, fmt.Sprintf(route, "show")); !strings.Contains(got, " dev lan0 ") {
+			t.Errorf("the kernel turned %q into %q", route, got)
+		}
+		ip(t, fmt.Sprintf(route, "del"))
+	}
+
+	// None of this may do anything, even if a control server sends it.
+	set(&router.Config{
+		LocalAddrs: prefixes("10.9.9.9/32", "100.100.100.100/32", "240.64.0.1/32", "fd00::1/128", "fd7a:115c:a1e0::53/128",
+			"100.64.1.9/32", "fd7a:115c:a1e0::1:9/128", "100.64.1.10/32"),
+		Routes: prefixes("0.0.0.0/0", "::/0", "0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1", "100.0.0.0/8",
+			"240.64.0.0/10", "fd7a:115c:a202::/48", "fd7a:115c:a200::/40", "fe80::/10", "127.0.0.0/8", "169.254.169.254/32"),
+		LocalRoutes:       prefixes("10.1.0.0/16"),
+		SubnetRoutes:      prefixes("10.1.0.0/16", "0.0.0.0/0", "::/0"),
+		SNATSubnetRoutes:  true,
+		StatefulFiltering: true,
+		NetfilterMode:     preftype.NetfilterOn,
+	})
+	check("what an extra slot must ignore", none, "240.0.1.9/32", "fd7a:115c:a201::1:9/128")
+
+	set(nil)
+	check("no configuration again", none)
+	set(&router.Config{LocalAddrs: prefixes("100.64.1.1/32"), Routes: prefixes("10.0.0.0/8")})
+	if err := r.Close(); err != nil {
+		t.Errorf("Close: %v", err)
+	}
+	check("closed", "")
+	if err := r.Set(nil); err == nil {
+		t.Error("Set after Close: no error")
+	}
+	// The device goes down with it, and with that the kernel's own routes.
+	dev.Close()
+	r.Close()
+	if after := hostPolicy(t); after != withoutInterface(before, "tailscale1") {
+		t.Errorf("after closing, rules and routes:\n%s\nwant:\n%s", after, before)
+	}
+}
+
+func TestLogEach(t *testing.T) {
+	var got []string
+	logf := func(format string, args ...any) { got = append(got, fmt.Sprintf(format, args...)) }
+	var many []int
+	for i := range 5000 {
+		many = append(many, i)
+	}
+	logEach(logf, "has", newIn(many[1:], []int{2, 5000}))
+	if len(got) != maxListed+1 || got[0] != "has 1" || got[1] != "has 3" || got[maxListed] != fmt.Sprintf("has: and %d more", 4998-maxListed) {
+		t.Errorf("for many: %q", got)
+	}
+	got = nil
+	logEach(logf, "has", newIn(many[:maxListed], nil))
+	if len(got) != maxListed || got[0] != "has 0" {
+		t.Errorf("for as many as there can be: %q", got)
+	}
+	got = newReasons(map[string]string{"b": "new", "a": "new", "c": "old", "d": "changed"}, map[string]string{"c": "old", "d": "old", "e": "old"}, strings.Compare)
+	if want := []string{"a: new", "b: new", "d: changed"}; !slices.Equal(got, want) {
+		t.Errorf("new reasons are %q; want %q", got, want)
+	}
+}
+
+// withoutInterface removes the lines about an interface.
+func withoutInterface(s, ifName string) string {
+	var ret strings.Builder
+	for line := range strings.Lines(s) {
+		if !strings.Contains(line, " dev "+ifName+" ") {
+			ret.WriteString(line)
+		}
+	}
+	return ret.String()
+}
+
+func TestSlotRouterWithoutIPv6(t *testing.T) {
+	if !onPrivateHost(t) {
+		return
+	}
+	sysctl(t, "ipv6/conf/all/disable_ipv6", "1")
+	sysctl(t, "ipv6/conf/default/disable_ipv6", "1")
+	r, _ := newTestSlotRouter(t)
+	if err := r.Up(); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Set(&router.Config{
+		LocalAddrs: prefixes("100.64.1.1/32", "fd7a:115c:a1e0::1:1/128"),
+		Routes:     prefixes("10.0.0.0/8", "fd00:1::/32"),
+	}); err != nil {
+		t.Errorf("with IPv6 turned off: %v", err)
+	}
+	if got, want := slotAddresses(t, "tailscale1"), []string{"240.0.1.1/32"}; !slices.Equal(got, want) {
+		t.Errorf("got addresses %q; want %q", got, want)
+	}
+	if got := slotPolicy(t); !strings.Contains(got, "10.0.0.0/8 dev tailscale1") {
+		t.Errorf("got rules and routes:\n%s\nwant some for IPv4", got)
+	}
+}
+
+// checkSlotSafe checks what must be true of slot 1's rules and routes at any time,
+// even in the middle of a change: traffic only gets there if the main tailnet's
+// peers are kept out, and if the host's own networks stay local.
+func checkSlotSafe(t *testing.T, what string) {
+	t.Helper()
+	conn, err := dialRTNL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	for _, family := range []uint8{unix.AF_INET, unix.AF_INET6} {
+		rules, err := conn.list(unix.RTM_GETRULE, family)
+		if err != nil {
+			t.Fatal(err)
+		}
+		has := map[uint32]bool{}
+		for _, o := range rules {
+			if o.num(unix.FRA_PROTOCOL) == unix.RTPROT_KERNEL {
+				has[o.num(unix.FRA_PRIORITY)] = true
+			}
+		}
+		if !has[4001] {
+			continue // Nothing gets into the slot.
+		}
+		if !has[3901] || !has[4101] {
+			t.Errorf("%s: %s has the lookup rule, but guard is %v and its target is %v", what, ipVersion(family), has[3901], has[4101])
+		}
+		routes, err := conn.list(unix.RTM_GETROUTE, family)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var accepted, throw, host []netip.Prefix
+		for _, o := range routes {
+			dst, ok := netip.AddrFromSlice(o.attrs[unix.RTA_DST])
+			if !ok {
+				continue
+			}
+			p := netip.PrefixFrom(dst, int(o.data[1]))
+			switch o.num(unix.RTA_TABLE) {
+			case 4001:
+				if o.data[7] == unix.RTN_THROW {
+					throw = append(throw, p)
+				} else {
+					accepted = append(accepted, p)
+				}
+			case unix.RT_TABLE_MAIN:
+				host = append(host, p)
+			}
+		}
+		for _, h := range host {
+			for _, a := range accepted {
+				if contains(a, h) && !slices.Contains(throw, h) && !tsaddr.Slot(1).IPv6Range().Contains(h.Addr()) {
+					t.Errorf("%s: the host's own network %v is routed to the slot, by %v", what, h, a)
+				}
+			}
+		}
+	}
+}
+
+// TestSlotRouterFailures makes each change that the router asks for fail, once
+// alone and once with all after it, as if tailscaled had been killed there.
+func TestSlotRouterFailures(t *testing.T) {
+	if !onPrivateHost(t) {
+		return
+	}
+	addOthersPolicy(t)
+	ip(t, `
+		link add lan0 type dummy
+		link set lan0 addrgenmode none up
+		addr add 10.1.0.1/16 dev lan0
+		addr add 172.16.1.1/24 dev lan0
+		-6 addr add fd00:1:1::1/64 dev lan0 nodad
+		-6 addr add fd00:2:1::1/64 dev lan0 nodad`)
+	dev := tstun.NewSlotDevice(t.Logf, 1, newTestTUN(t, "tailscale1"))
+	before := hostPolicy(t)
+	a := &router.Config{
+		LocalAddrs: prefixes("100.64.1.1/32", "fd7a:115c:a1e0::1:1/128"),
+		Routes:     prefixes("10.0.0.0/8", "fd00:1::/32"),
+	}
+	b := &router.Config{
+		LocalAddrs: prefixes("100.64.1.9/32", "fd7a:115c:a1e0::1:9/128"),
+		Routes:     prefixes("10.0.0.0/15", "172.16.0.0/12", "fd00:1::/40", "fd00:2::/32"),
+	}
+	state := func() string {
+		return slotPolicy(t) + strings.Join(slotAddresses(t, "tailscale1"), "\n")
+	}
+
+	// run does all that a router does in its life. It returns the number of
+	// changes that the router asked for, and the state after each step.
+	run := func(failAt int32, andLater bool, want []string) (changes int32, states []string) {
+		what := fmt.Sprintf("change %d fails", failAt)
+		if andLater {
+			what = fmt.Sprintf("changes from %d on fail", failAt)
+		}
+		var n atomic.Int32
+		rtnlFault = func(m netlink.Message) error {
+			i := n.Add(1)
+			checkSlotSafe(t, fmt.Sprintf("%s: before change %d", what, i))
+			if i == failAt || andLater && i > failAt {
+				return errors.New("made to fail")
+			}
+			return nil
+		}
+		r := newTestSlotRouterFor(t, dev)
+		r.logf = logger.Discard
+		defer func() {
+			r.Close()
+			rtnlFault = nil
+			checkSlotSafe(t, what+": at the end")
+		}()
+
+		err := r.Up()
+		checkSlotSafe(t, what+": after Up")
+		if err != nil {
+			if n.Load() < failAt {
+				t.Errorf("%s: Up: %v", what, err)
+			}
+			// tailscaled doesn't start then.
+			if got := slotPolicy(t); got != "" && !andLater {
+				t.Errorf("%s: after Up failed, rules and routes:\n%s\nwant none", what, got)
+			}
+			return n.Load(), nil
+		}
+		for i, cfg := range []*router.Config{nil, a, b, a, nil} {
+			before := n.Load()
+			err := r.Set(cfg)
+			checkSlotSafe(t, fmt.Sprintf("%s: after Set %d", what, i))
+			if failed := before < failAt && failAt <= n.Load() || andLater && failAt <= n.Load(); (err != nil) != failed {
+				t.Errorf("%s: Set %d returned error %v", what, i, err)
+			}
+			got := state()
+			if want != nil && !(andLater && n.Load() >= failAt) {
+				if err != nil {
+					err = r.Set(cfg)
+				}
+				if got = state(); got != want[i] || err != nil {
+					t.Errorf("%s: after Set %d: error %v and\n%s\nwant:\n%s", what, i, err, got, want[i])
+				}
+			}
+			states = append(states, got)
+		}
+		err = r.Close()
+		if failed := n.Load() >= failAt; (err != nil) != failed && (andLater || err != nil) {
+			t.Errorf("%s: Close returned error %v", what, err)
+		}
+		return n.Load(), states
+	}
+
+	total, want := run(1<<30, false, nil)
+	if got := hostPolicy(t); got != before {
+		t.Fatalf("after closing, rules and routes:\n%s\nwant:\n%s", got, before)
+	}
+	t.Logf("%d changes", total)
+	for failAt := int32(1); failAt <= total && !t.Failed(); failAt++ {
+		for _, andLater := range []bool{false, true} {
+			run(failAt, andLater, want)
+			// The next tailscaled has the same interface, if that is a
+			// persistent one, and has to clear up.
+			run(1<<30, false, want)
+			if got := hostPolicy(t); got != before {
+				t.Fatalf("change %d fails, and later ones %v: the next tailscaled leaves rules and routes:\n%s\nwant:\n%s", failAt, andLater, got, before)
+			}
+		}
+	}
+}

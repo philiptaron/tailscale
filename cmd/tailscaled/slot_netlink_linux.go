@@ -8,6 +8,7 @@ package main
 import (
 	"encoding/binary"
 	"errors"
+	"net/netip"
 
 	"github.com/mdlayher/netlink"
 	"golang.org/x/sys/unix"
@@ -129,6 +130,33 @@ func (c *rtnl) listOnce(typ netlink.HeaderType, header []byte) ([]rtnlObject, er
 		ret = append(ret, o)
 	}
 	return ret, nil
+}
+
+// gateways returns the gateways of a route.
+func (o rtnlObject) gateways() (ret []netip.Addr) {
+	add := func(b []byte) {
+		if ip, ok := netip.AddrFromSlice(b); ok {
+			ret = append(ret, ip)
+		}
+	}
+	add(o.attrs[unix.RTA_GATEWAY])
+	// A route with several of them has a list. Each has a header, which starts
+	// with its length, and its own attributes.
+	for b := o.attrs[unix.RTA_MULTIPATH]; len(b) >= unix.SizeofRtNexthop; {
+		size := int(binary.NativeEndian.Uint16(b))
+		if size < unix.SizeofRtNexthop || size > len(b) {
+			break
+		}
+		if ad, err := netlink.NewAttributeDecoder(b[unix.SizeofRtNexthop:size]); err == nil {
+			for ad.Next() {
+				if ad.Type() == unix.RTA_GATEWAY {
+					add(ad.Bytes())
+				}
+			}
+		}
+		b = b[size:]
+	}
+	return ret
 }
 
 // delete deletes an object that list returned. It sends back what the kernel

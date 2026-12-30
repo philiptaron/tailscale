@@ -140,8 +140,7 @@ func TestSlotFlag(t *testing.T) {
 		{"--slot=1", slotArgsLine("tailscale1", sock1, state1, logs1) + policy1},
 		{"--slot 1 --slot 1", slotArgsLine("tailscale1", sock1, state1, logs1)},
 		{"--slot=63", slotArgsLine("tailscale63", "/run/tailscale-63/tailscaled.sock", "/var/lib/tailscale-63/tailscaled.state", "/var/lib/tailscale-63") + " policy=/etc/tailscale-63/syspolicy.json"},
-		{"--slot=1 --tun=foo", slotArgsLine("foo", sock1, state1, logs1)},
-		{"--tun=foo --slot=1", slotArgsLine("foo", sock1, state1, logs1)},
+		{"--slot=1 --tun=tailscale1", slotArgsLine("tailscale1", sock1, state1, logs1)},
 		{"--slot=1 --socket=/run/s", slotArgsLine("tailscale1", "/run/s", state1, logs1)},
 		{"--socket=/run/s --slot=1", slotArgsLine("tailscale1", "/run/s", state1, logs1)},
 		{"--slot=1 --statedir=/run/d", slotArgsLine("tailscale1", sock1, "/run/d/tailscaled.state", "/run/d")},
@@ -181,9 +180,14 @@ func TestSlotFlag(t *testing.T) {
 		{"--slot=-1", "invalid slot"},
 		{"--slot=01", "invalid slot"},
 		{"--slot=1 --slot=2", "already set to 1"},
-		{"--slot=1 --tun=tailscale0", "the interface of slot 0"},
-		{"--slot=1 --tun=tailscale2,userspace-networking", "the interface of slot 2"},
-		{"--slot=1 --tun=tap:tap0", "can't use a TAP device"},
+		{"--slot=1 --tun=tailscale0", "can use only tailscale1"},
+		{"--tun=tailscale2 --slot=1", "can use only tailscale1"},
+		{"--slot=1 --tun=foo", "can use only tailscale1"},
+		{"--slot=1 --tun=tap:tap0", "can use only tailscale1"},
+		{"--slot=1 --tun=userspace-networking", "can use only tailscale1"},
+		{"--slot=1 --tun=tailscale1,userspace-networking", "can use only tailscale1"},
+		{"--slot=1 --tun=", "can use only tailscale1"},
+		{"--slot=1 --cleanup --tun=foo", "can use only tailscale1"},
 		{"--slot=1 --statedir=", "--statedir is empty"},
 		{"--slot=1 --statedir= --state=/var/lib/tailscale/tailscaled.state", "--statedir is empty"},
 		{"--slot=1 --state=/var/lib/tailscale/tailscaled.state", "--state=/var/lib/tailscale/tailscaled.state: that belongs to slot 0"},
@@ -328,7 +332,7 @@ func TestSlotCleanUp(t *testing.T) {
 		}
 	}
 
-	run("--slot=2 --tun=foo --cleanup")
+	run("--slot=2 --cleanup")
 	ip(t, `
 		route add 240.64.0.0/10 dev tailscale0 table 4002
 		-6 route add throw fd00:1::/64 table 4002`)
@@ -348,8 +352,6 @@ func TestSlotCleanUp(t *testing.T) {
 	running := hostPolicy(t)
 	run("--slot=1 --cleanup")
 	check("cleanup of a running slot", running)
-	run("--slot=1 --tun=userspace-networking --cleanup")
-	check("cleanup of a running slot, with another --tun", running)
 	out, err := tailscaled(t, "--slot=1").CombinedOutput()
 	if err == nil || !bytes.Contains(out, []byte("tailscale1 is in use by another process")) {
 		t.Errorf("a second tailscaled for slot 1: %v\n%s", err, out)
@@ -364,13 +366,6 @@ func TestSlotCleanUp(t *testing.T) {
 		t.Errorf("after cleanup, /var/lib has %v, %v; want nothing", ents, err)
 	}
 
-	// Without --cleanup, tailscaled goes on to set up its interface.
-	out, err = tailscaled(t, "--slot=1").CombinedOutput()
-	if err == nil || !bytes.Contains(out, []byte("extra slots can't use a network interface yet")) {
-		t.Errorf("tailscaled for slot 1: %v\n%s", err, out)
-	}
-	check("tailscaled for slot 1", clean)
-
 	// This is what the slot must avoid. If the stock cleanup no longer does
 	// it, the checks above show nothing.
 	ip(t, "link del tailscale0")
@@ -383,15 +378,19 @@ func TestSlotCleanUp(t *testing.T) {
 	}
 }
 
-// TestSlotRuns checks that an extra slot keeps its files apart from slot 0's.
+// TestSlotRuns checks that an extra slot keeps its files and its part of the
+// host's network configuration apart from slot 0's.
 func TestSlotRuns(t *testing.T) {
 	if !onPrivateHost(t) {
 		return
 	}
-	addSlot1Policy(t) // left by a tailscaled that crashed
+	addSlot0Firewall(t)
+	addOthersPolicy(t)
 	addSlot0DNS(t)
-	resolvConf := hostDNS(t)
-	cmd := tailscaled(t, "--slot=1 --tun=userspace-networking")
+	policy, firewall, resolvConf := hostPolicy(t), firewallChains(t), hostDNS(t)
+	addSlot1Policy(t) // left by a tailscaled that crashed
+	ip(t, "-4 rule add pref 4001 lookup main protocol kernel")
+	cmd := tailscaled(t, "--slot=1")
 	var out bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &out
 	if err := cmd.Start(); err != nil {
@@ -408,8 +407,13 @@ func TestSlotRuns(t *testing.T) {
 	if err != nil {
 		t.Error(err)
 	}
-	if got := hostPolicy(t); strings.Contains(got, "4001") {
-		t.Errorf("rules and routes:\n%s\nwant none of slot 1's", got)
+	if got, want := slotPolicy(t), lines(slotRules4+`
+		240.0.0.0/10 dev tailscale1 proto 2`+slotRules6+`
+		fd7a:115c:a201::/48 dev tailscale1 proto 2`); got != want {
+		t.Errorf("rules and routes:\n%s\nwant:\n%s", got, want)
+	}
+	if got := firewallChains(t); got != firewall {
+		t.Errorf("firewall:\n%s\nwant:\n%s", got, firewall)
 	}
 	if got := hostDNS(t); got != resolvConf {
 		t.Errorf("DNS:\n%s\nwant:\n%s", got, resolvConf)
@@ -417,6 +421,12 @@ func TestSlotRuns(t *testing.T) {
 	cmd.Process.Signal(syscall.SIGTERM)
 	if err := cmd.Wait(); err != nil {
 		t.Errorf("tailscaled: %v", err)
+	}
+	if got := hostPolicy(t); got != policy {
+		t.Errorf("rules and routes after stopping:\n%s\nwant:\n%s", got, policy)
+	}
+	if got := firewallChains(t); got != firewall {
+		t.Errorf("firewall after stopping:\n%s\nwant:\n%s", got, firewall)
 	}
 	if got := hostDNS(t); got != resolvConf {
 		t.Errorf("DNS after stopping:\n%s\nwant:\n%s", got, resolvConf)

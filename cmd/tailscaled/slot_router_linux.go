@@ -1,0 +1,437 @@
+// Copyright (c) Tailscale Inc & contributors
+// SPDX-License-Identifier: BSD-3-Clause
+
+//go:build !android && !ts_omit_netstack && !ts_omit_osrouter
+
+package main
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"maps"
+	"net"
+	"net/netip"
+	"os"
+	"slices"
+	"strings"
+	"sync"
+
+	"github.com/mdlayher/netlink"
+	"golang.org/x/sys/unix"
+	"tailscale.com/net/tsaddr"
+	"tailscale.com/net/tstun"
+	"tailscale.com/types/logger"
+	"tailscale.com/util/set"
+	"tailscale.com/wgengine/router"
+)
+
+// slotRouter is the [router.Router] of an extra slot. It gives the slot's
+// interface an address, and gets traffic for the slot there with policy rules
+// and a routing table of its own. It leaves the host's firewall and sysctls
+// alone.
+type slotRouter struct {
+	logf   logger.Logf
+	slot   tsaddr.Slot
+	dev    *tstun.SlotDevice
+	ifName string
+	ifIdx  int
+
+	mu       sync.Mutex
+	closed   bool
+	ip4, ip6 netip.Addr // this host's, in the tailnet; can be invalid
+	accepted []netip.Prefix
+	refused  map[netip.Prefix]string           // and why
+	hidden   map[uint8]map[netip.Prefix]string // accepted, but not used, and why; by address family
+}
+
+func newSlotRouter(s tsaddr.Slot, opts router.NewOpts) (router.Router, error) {
+	dev, ok := opts.Tun.(*tstun.SlotDevice)
+	if !ok {
+		return nil, fmt.Errorf("unexpected device %T", opts.Tun)
+	}
+	name, err := dev.Name()
+	if err != nil {
+		return nil, err
+	}
+	iface, err := net.InterfaceByName(name)
+	if err != nil {
+		return nil, err
+	}
+	return &slotRouter{
+		logf:   opts.Logf,
+		slot:   s,
+		dev:    dev,
+		ifName: name,
+		ifIdx:  iface.Index,
+		hidden: map[uint8]map[netip.Prefix]string{},
+	}, nil
+}
+
+// Up implements [router.Router].
+func (r *slotRouter) Up() error {
+	// Start with nothing, whatever ran before.
+	if err := removeSlotPolicy(r.slot); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := errors.Join(r.setLink(true), r.reconcileLocked()); err != nil {
+		return errors.Join(err, removeSlotPolicy(r.slot))
+	}
+	return nil
+}
+
+// Set implements [router.Router]. Of the configuration, it only uses this host's
+// addresses and the subnet routes. An extra slot can't use an exit node, or
+// advertise anything, whatever its settings say.
+func (r *slotRouter) Set(cfg *router.Config) error {
+	if cfg == nil {
+		cfg = new(router.Config)
+	}
+	var ip4, ip6 netip.Addr
+	for _, p := range cfg.LocalAddrs {
+		ip := p.Addr()
+		switch {
+		case !tsaddr.IsTailscaleIP(ip) || ip == tsaddr.TailscaleServiceIP() || ip == tsaddr.TailscaleServiceIPv6():
+			r.logf("ignoring the address %v, which isn't one for a device in a tailnet", ip)
+		case ip.Is4() && !ip4.IsValid():
+			ip4 = ip
+		case ip.Is6() && !ip6.IsValid():
+			ip6 = ip
+		default:
+			r.logf("ignoring the address %v, because there can be only one for each IP version", ip)
+		}
+	}
+	var accepted []netip.Prefix
+	refused := map[netip.Prefix]string{}
+	for _, p := range cfg.Routes {
+		p = p.Masked()
+		if inTailnetRange(p) {
+			continue
+		}
+		if why := whyRefuseRoute(p); why != "" {
+			refused[p] = why
+		} else {
+			accepted = append(accepted, p)
+		}
+	}
+	slices.SortFunc(accepted, netip.Prefix.Compare)
+	accepted = slices.Compact(accepted)
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return errors.New("the router is closed")
+	}
+	logEach(r.logf, "accepted route", newIn(accepted, r.accepted))
+	logEach(r.logf, "no longer has route", newIn(r.accepted, accepted))
+	logEach(r.logf, "refused route", newReasons(refused, r.refused, netip.Prefix.Compare))
+	r.ip4, r.ip6 = ip4, ip6
+	r.accepted, r.refused = accepted, refused
+	r.dev.SetAddrs(ip4, ip6)
+	return r.reconcileLocked()
+}
+
+// newIn returns the values in list that aren't in old, as strings.
+func newIn[T comparable](list, old []T) (ret []string) {
+	isOld := set.SetOf(old)
+	for _, v := range list {
+		if !isOld.Contains(v) {
+			ret = append(ret, fmt.Sprint(v))
+		}
+	}
+	return ret
+}
+
+// newReasons returns the keys and values of why that aren't in old, as strings.
+func newReasons[K comparable](why, old map[K]string, compare func(a, b K) int) (ret []string) {
+	for _, k := range slices.SortedFunc(maps.Keys(why), compare) {
+		if old[k] != why[k] {
+			ret = append(ret, fmt.Sprintf("%v: %s", k, why[k]))
+		}
+	}
+	return ret
+}
+
+// maxListed is how many settings of the same kind the log lists. A tailnet can have
+// thousands of routes.
+const maxListed = 20
+
+// logEach logs a line for each value, unless there are too many.
+func logEach(logf logger.Logf, what string, values []string) {
+	for _, v := range values[:min(len(values), maxListed)] {
+		logf("%s %s", what, v)
+	}
+	if n := len(values) - maxListed; n > 0 {
+		logf("%s: and %d more", what, n)
+	}
+}
+
+// Close implements [router.Router]. It removes all that the slot installed.
+func (r *slotRouter) Close() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return nil
+	}
+	r.closed = true
+	r.dev.SetAddrs(netip.Addr{}, netip.Addr{})
+	err := removeSlotPolicy(r.slot)
+	// The interface usually goes away with tailscaled, but it can be a
+	// persistent one.
+	if conn, dialErr := dialRTNL(); dialErr != nil {
+		err = errors.Join(err, dialErr)
+	} else {
+		for _, family := range []uint8{unix.AF_INET, unix.AF_INET6} {
+			err = errors.Join(err, r.setAddr(conn, family, netip.Addr{}))
+		}
+		conn.Close()
+	}
+	return errors.Join(err, r.setLink(false))
+}
+
+// reconcileLocked makes the slot's addresses, routes and policy rules what they
+// should be, whatever they are now. After an error, some traffic for the tailnet
+// may not get there, but no other traffic does. r.mu must be held.
+func (r *slotRouter) reconcileLocked() error {
+	conn, err := dialRTNL()
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	return errors.Join(
+		r.reconcileFamily(conn, unix.AF_INET),
+		r.reconcileFamily(conn, unix.AF_INET6),
+	)
+}
+
+func (r *slotRouter) reconcileFamily(conn *rtnl, family uint8) error {
+	rules := slotRules(r.slot)
+	lookup := rules[len(rules)-1]
+	for _, rule := range rules[:len(rules)-1] {
+		err := conn.addRule(family, rule)
+		if family == unix.AF_INET6 && (errors.Is(err, unix.EAFNOSUPPORT) || errors.Is(err, unix.EOPNOTSUPP)) {
+			return nil // The host has IPv6 turned off.
+		}
+		if err != nil {
+			return errors.Join(err, conn.deleteRule(family, lookup))
+		}
+	}
+	var addrErr error
+	if family == unix.AF_INET || r.hasIPv6() {
+		addrErr = r.setAddr(conn, family, r.addr(family))
+		if err := r.setRoutes(conn, family); err != nil {
+			return errors.Join(addrErr, err, conn.deleteRule(family, lookup))
+		}
+	}
+	return errors.Join(addrErr, conn.addRule(family, lookup))
+}
+
+func (r *slotRouter) addr(family uint8) netip.Addr {
+	if family == unix.AF_INET6 {
+		return r.ip6
+	}
+	return r.ip4
+}
+
+// hasIPv6 reports whether the slot's interface can have IPv6 addresses.
+func (r *slotRouter) hasIPv6() bool {
+	b, err := os.ReadFile("/proc/sys/net/ipv6/conf/" + r.ifName + "/disable_ipv6")
+	return err == nil && strings.TrimSpace(string(b)) == "0"
+}
+
+// setLink turns the interface on or off.
+func (r *slotRouter) setLink(up bool) error {
+	conn, err := dialRTNL()
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	header := make([]byte, unix.SizeofIfInfomsg)
+	binary.NativeEndian.PutUint32(header[4:], uint32(r.ifIdx))
+	if up {
+		binary.NativeEndian.PutUint32(header[8:], unix.IFF_UP)
+	}
+	binary.NativeEndian.PutUint32(header[12:], unix.IFF_UP) // what to change
+	if err := conn.change(unix.RTM_NEWLINK, 0, header, nil); err != nil {
+		return fmt.Errorf("setting %s up or down: %w", r.ifName, err)
+	}
+	return nil
+}
+
+// setAddr makes ip, an address in the tailnet, the only one of the slot's
+// addresses that the interface has. If ip is invalid, there is none.
+func (r *slotRouter) setAddr(conn *rtnl, family uint8, ip netip.Addr) error {
+	var want netip.Prefix
+	if ip.IsValid() {
+		ip = r.slot.ToHost(ip)
+		want = netip.PrefixFrom(ip, ip.BitLen())
+	}
+	objs, err := conn.list(unix.RTM_GETADDR, family)
+	if err != nil {
+		return fmt.Errorf("listing %s addresses: %w", ipVersion(family), err)
+	}
+	have := false
+	for _, o := range objs {
+		if binary.NativeEndian.Uint32(o.data[4:]) != uint32(r.ifIdx) {
+			continue
+		}
+		b := o.attrs[unix.IFA_LOCAL]
+		if b == nil {
+			b = o.attrs[unix.IFA_ADDRESS]
+		}
+		got, ok := netip.AddrFromSlice(b)
+		if !ok || !r.slot.IPv4Range().Contains(got) && !r.slot.IPv6Range().Contains(got) {
+			continue
+		}
+		p := netip.PrefixFrom(got, int(o.data[1]))
+		if p == want {
+			have = true
+		} else if err := conn.delete(unix.RTM_DELADDR, o); err != nil {
+			return fmt.Errorf("removing address %v: %w", p, err)
+		}
+	}
+	if have || !want.IsValid() {
+		return nil
+	}
+	header := make([]byte, unix.SizeofIfAddrmsg)
+	header[0], header[1] = family, byte(want.Bits())
+	binary.NativeEndian.PutUint32(header[4:], uint32(r.ifIdx))
+	err = conn.change(unix.RTM_NEWADDR, netlink.Create|netlink.Replace, header, func(ae *netlink.AttributeEncoder) {
+		ae.Bytes(unix.IFA_LOCAL, ip.AsSlice())
+		ae.Bytes(unix.IFA_ADDRESS, ip.AsSlice())
+	})
+	if err != nil {
+		return fmt.Errorf("adding address %v: %w", want, err)
+	}
+	return nil
+}
+
+// slotRoute says what the kernel should do with packets to dst.
+type slotRoute struct {
+	dst netip.Prefix
+	typ uint8 // such as [unix.RTN_THROW]
+}
+
+// setRoutes makes the slot's routing table what it should be. After an error, the
+// table may take traffic that isn't for the tailnet.
+func (r *slotRouter) setRoutes(conn *rtnl, family uint8) error {
+	objs, err := conn.list(unix.RTM_GETROUTE, family)
+	if err != nil {
+		return fmt.Errorf("listing %s routes: %w", ipVersion(family), err)
+	}
+	have := map[int]slotRoute{} // by index in objs
+	var host []netip.Prefix
+	hostNeeds := hostDNSServers()
+	for i, o := range objs {
+		if binary.NativeEndian.Uint32(o.data[8:])&unix.RTM_F_CLONED != 0 {
+			continue // The kernel has learned something, such as an MTU, for one address in a route.
+		}
+		dst, ok := netip.AddrFromSlice(o.attrs[unix.RTA_DST])
+		if !ok { // the default route
+			dst = netip.IPv4Unspecified()
+			if family == unix.AF_INET6 {
+				dst = netip.IPv6Unspecified()
+			}
+		}
+		rt := slotRoute{netip.PrefixFrom(dst, int(o.data[1])), o.data[7]}
+		switch o.num(unix.RTA_TABLE) {
+		case slotTable + uint32(r.slot):
+			have[i] = rt
+		case unix.RT_TABLE_MAIN, unix.RT_TABLE_DEFAULT:
+			if rt.typ != unix.RTN_THROW {
+				host = append(host, rt.dst)
+				hostNeeds = append(hostNeeds, o.gateways()...)
+			}
+		}
+	}
+	own := r.slot.IPv4Range()
+	if family == unix.AF_INET6 {
+		own = r.slot.IPv6Range()
+	}
+	var accepted []netip.Prefix
+	for _, p := range r.accepted {
+		if p.Addr().Is4() == own.Addr().Is4() {
+			accepted = append(accepted, p)
+		}
+	}
+	routes, throw, hidden := slotTableRoutes(accepted, host, hostNeeds)
+	logEach(r.logf, "not using route", newReasons(hidden, r.hidden[family], netip.Prefix.Compare))
+	r.hidden[family] = hidden
+
+	missing := map[slotRoute]bool{{own, unix.RTN_UNICAST}: true}
+	for _, p := range routes {
+		missing[slotRoute{p, unix.RTN_UNICAST}] = true
+	}
+	for _, p := range throw {
+		missing[slotRoute{p, unix.RTN_THROW}] = true
+	}
+	for i, rt := range have {
+		o := objs[i]
+		if missing[rt] && o.data[5] == unix.RTPROT_KERNEL && (rt.typ == unix.RTN_THROW || o.num(unix.RTA_OIF) == uint32(r.ifIdx)) {
+			delete(missing, rt)
+			delete(have, i)
+		}
+	}
+
+	// What is left in have is stale. A subnet route is only safe with its throw
+	// routes, so add those before it and remove them after it.
+	add := func(typ uint8) error {
+		for rt := range missing {
+			if rt.typ == typ {
+				if err := r.addRoute(conn, rt); err != nil {
+					return fmt.Errorf("adding route %v: %w", rt.dst, err)
+				}
+			}
+		}
+		return nil
+	}
+	remove := func(isThrow bool) error {
+		for i, rt := range have {
+			if (rt.typ == unix.RTN_THROW) == isThrow {
+				if err := conn.delete(unix.RTM_DELROUTE, objs[i]); err != nil {
+					return fmt.Errorf("deleting route %v: %w", rt.dst, err)
+				}
+			}
+		}
+		return nil
+	}
+	if err := add(unix.RTN_THROW); err != nil {
+		return err
+	}
+	if err := remove(false); err != nil {
+		return err
+	}
+	if err := add(unix.RTN_UNICAST); err != nil {
+		return err
+	}
+	return remove(true)
+}
+
+// addRoute adds a route to the slot's table, in place of any other for the same
+// addresses.
+//
+// It is marked as the kernel's because systemd-networkd deletes routes that it
+// doesn't know, except those.
+func (r *slotRouter) addRoute(conn *rtnl, rt slotRoute) error {
+	header := make([]byte, unix.SizeofRtMsg)
+	header[0] = unix.AF_INET
+	if rt.dst.Addr().Is6() {
+		header[0] = unix.AF_INET6
+	}
+	header[1] = byte(rt.dst.Bits())
+	header[5] = unix.RTPROT_KERNEL
+	// If a new route of the host has a gateway but no interface, the kernel looks
+	// up the gateway, and ignores the routes with a wider scope than this. Without
+	// it on the throw routes, the host's default route could go to the tailnet.
+	header[6] = unix.RT_SCOPE_LINK
+	header[7] = rt.typ
+	return conn.change(unix.RTM_NEWROUTE, netlink.Create|netlink.Replace, header, func(ae *netlink.AttributeEncoder) {
+		ae.Uint32(unix.RTA_TABLE, slotTable+uint32(r.slot))
+		ae.Bytes(unix.RTA_DST, rt.dst.Addr().AsSlice())
+		if rt.typ == unix.RTN_UNICAST {
+			ae.Uint32(unix.RTA_OIF, uint32(r.ifIdx))
+		}
+	})
+}

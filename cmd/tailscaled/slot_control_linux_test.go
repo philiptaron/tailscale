@@ -113,7 +113,7 @@ func TestSlotRefusesRequests(t *testing.T) {
 	}
 	addWAN(t)
 	slot0 := startDaemon(t, onThisHost, "slot0", "--tun=userspace-networking --port=0", "/run/tailscale/tailscaled.sock")
-	slot1 := startDaemon(t, onThisHost, "slot1", "--slot=1 --tun=userspace-networking --port=0", "/run/tailscale-1/tailscaled.sock")
+	slot1 := startDaemon(t, onThisHost, "slot1", "--slot=1 --port=0", "/run/tailscale-1/tailscaled.sock")
 	// check waits until s has got a request for each of the paths from slot 0,
 	// and checks that it got none from slot 1.
 	check := func(t *testing.T, s *localService, paths ...string) {

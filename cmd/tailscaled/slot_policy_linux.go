@@ -64,6 +64,21 @@ func slotRules(s tsaddr.Slot) []policyRule {
 	}
 }
 
+// addRule adds a policy rule, unless the host has it already.
+func (c *rtnl) addRule(family uint8, r policyRule) error {
+	header := make([]byte, unix.SizeofRtMsg)
+	header[0], header[7] = family, r.action
+	err := c.change(unix.RTM_NEWRULE, netlink.Create|netlink.Excl, header, func(ae *netlink.AttributeEncoder) {
+		ae.Uint32(unix.FRA_PRIORITY, r.priority)
+		ae.Uint8(unix.FRA_PROTOCOL, unix.RTPROT_KERNEL)
+		r.attrs(ae)
+	})
+	if err != nil && !errors.Is(err, unix.EEXIST) {
+		return fmt.Errorf("adding %s policy rule %d: %w", ipVersion(family), r.priority, err)
+	}
+	return nil
+}
+
 func (c *rtnl) deleteRule(family uint8, r policyRule) error {
 	err := c.deleteAll(unix.RTM_GETRULE, unix.RTM_DELRULE, family, func(o rtnlObject) bool {
 		return o.num(unix.FRA_PRIORITY) == r.priority && o.num(unix.FRA_PROTOCOL) == unix.RTPROT_KERNEL
