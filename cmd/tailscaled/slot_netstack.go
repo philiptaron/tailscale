@@ -7,8 +7,10 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"net/netip"
+	"strings"
 
 	"tailscale.com/net/packet"
 	"tailscale.com/net/tsaddr"
@@ -24,6 +26,7 @@ import (
 // slot. It must run before the stack starts.
 func setUpSlotNetstack(ns *netstack.Impl, dialer *tsdial.Dialer, sys *tsd.System) {
 	useNetstackForTailnet(ns, dialer, sys)
+	dialer.SetUserDialResolver(lookUpOnHost)
 	refuseForwarding(sys.Tun.Get())
 
 	// After tailscaled's own services, such as "tailscale serve", there are only
@@ -73,6 +76,28 @@ func useNetstackForTailnet(ns *netstack.Impl, dialer *tsdial.Dialer, sys *tsd.Sy
 		// aren't for the tailnet.
 		return !isPublic(ip) && ip != stubResolver || routes != nil && routes.hasRoute(ip)
 	}
+}
+
+// lookUpOnHost looks up a name that isn't in the slot's tailnet, for "tailscale nc"
+// and others. As without it, this host answers. So an address like those in the
+// tailnet is that of a device in the main tailnet, but a connection would lead to
+// the one that has it in the slot's.
+func lookUpOnHost(ctx context.Context, network, host string, port uint16) ([]netip.AddrPort, error) {
+	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip"+strings.TrimLeft(network, "tcudp"), host) // ip, ip4 or ip6
+	if err != nil {
+		return nil, err
+	}
+	ret := make([]netip.AddrPort, 0, len(ips))
+	for _, ip := range ips {
+		ip = ip.Unmap()
+		if slot.ToHost(ip) != ip {
+			// Without the address, which the tailscale command would take for
+			// one in the slot.
+			return nil, fmt.Errorf("%q is in the main tailnet on this host, not in slot %d", host, slot)
+		}
+		ret = append(ret, netip.AddrPortFrom(ip, port))
+	}
+	return ret, nil
 }
 
 // refuseForwarding drops packets from the tailnet that aren't for this host. Those

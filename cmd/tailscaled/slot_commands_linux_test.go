@@ -58,6 +58,7 @@ func TestSlotCommands(t *testing.T) {
 		return
 	}
 	n := newDaemonNet(t)
+	host := tsaddr.Slot(1).ToHost
 	newTestSystemd(t, tailscale) // which also puts the command in place
 	exe, err1 := os.Executable()
 	never, forever, err2 := os.Pipe() // input that doesn't end
@@ -69,9 +70,12 @@ func TestSlotCommands(t *testing.T) {
 	// On this host, these names lead to devices in the main tailnet. In slot 1's,
 	// others have the same addresses.
 	mainNames := map[string]netip.Addr{"main4.example": n.peer4, "main6.example": n.peer6}
+	workNames := map[string]netip.Addr{"work4.example": host(n.peer4), "work6.example": host(n.peer6)}
 	var hosts strings.Builder
-	for name, ip := range mainNames {
-		fmt.Fprintln(&hosts, ip, name)
+	for _, names := range []map[string]netip.Addr{mainNames, workNames} {
+		for name, ip := range names {
+			fmt.Fprintln(&hosts, ip, name)
+		}
 	}
 	if err := os.WriteFile("/etc/hosts", []byte(hosts.String()), 0644); err != nil {
 		t.Fatal(err)
@@ -89,7 +93,6 @@ func TestSlotCommands(t *testing.T) {
 	lines := func(ips ...netip.Addr) string {
 		return fmt.Sprintln(ips[0]) + fmt.Sprintln(ips[1])
 	}
-	host := tsaddr.Slot(1).ToHost
 
 	if got, want := run("0", "ip"), lines(n.self4, n.self6); got != want {
 		t.Errorf("slot 0's addresses are\n%s\nwant\n%s", got, want)
@@ -182,7 +185,23 @@ func TestSlotCommands(t *testing.T) {
 		}
 	}
 
+	for name := range workNames {
+		if got := run("1", fmt.Sprintf("nc %s %d", name, whoPort)); !strings.HasPrefix(got, "work ") {
+			t.Errorf("--slot=1 nc %s printed %q; want an answer from workpeer", name, got)
+		}
+	}
 	for name, ip := range mainNames {
+		nc := fmt.Sprintf("nc %s %d", name, whoPort)
+		if got := run("0", nc); !strings.HasPrefix(got, "main ") {
+			t.Errorf("--slot=0 %s printed %q; want an answer from mainpeer", nc, got)
+		}
+		cmd := exec.CommandContext(t.Context(), "tailscale", strings.Fields("--slot=1 "+nc)...)
+		cmd.Stdin = never
+		out, err := cmd.CombinedOutput()
+		if want := fmt.Sprintf("%q is in the main tailnet on this host, not in slot 1", name); err == nil || !strings.Contains(string(out), want) {
+			t.Errorf("--slot=1 %s: %v, %s; want %s", nc, err, out, want)
+		}
+
 		if got := run("0", "ping --c=1 "+name); !strings.HasPrefix(got, "pong from mainpeer ") {
 			t.Errorf("--slot=0 ping %s printed %q; want an answer from mainpeer", name, got)
 		}
