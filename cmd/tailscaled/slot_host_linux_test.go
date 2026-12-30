@@ -89,8 +89,24 @@ func onPrivateHost(t *testing.T) bool {
 			t.Skipf("can't hide %s here: %v", tpm, err)
 		}
 	}
+	// The kernel's network settings are those of the private host.
+	const settings = "/proc/sys/net"
+	if err := unix.Mount(settings, settings, "", unix.MS_BIND, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.MountSetattr(unix.AT_FDCWD, settings, 0, &unix.MountAttr{Attr_clr: unix.MOUNT_ATTR_RDONLY}); err != nil {
+		t.Fatal(err)
+	}
 	ip(t, "link set lo up")
 	return true
+}
+
+// sysctl changes a setting of the kernel's network stack.
+func sysctl(t *testing.T, name, value string) {
+	t.Helper()
+	if err := os.WriteFile("/proc/sys/net/"+name, []byte(value), 0); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // ip runs the ip command with each of the given lines as its arguments, and

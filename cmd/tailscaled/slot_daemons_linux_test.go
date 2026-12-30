@@ -206,7 +206,7 @@ func TestSlotPolicyFile(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	const flags = "--slot=1 --tun=userspace-networking --port=0"
+	const flags = "--slot=1 --port=0"
 
 	writePolicy("/etc/tailscale")
 	t.Run("slot0s", func(t *testing.T) {
