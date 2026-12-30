@@ -34,10 +34,12 @@ func applySlot(root *ffcli.Command, args []string) ([]string, error) {
 	// Only for --help and shell completion.
 	root.FlagSet.Int("slot", 0, fmt.Sprintf("tailnet slot to use, 0 to %d, where 0 is the main tailnet; also works after a subcommand", tsaddr.MaxSlot))
 
-	slot, args, err := cutSlot(root, args)
+	login := addSlotLogin(root, args)
+	slot, given, args, err := cutSlot(root, args)
 	if err != nil {
 		return nil, err
 	}
+	login.slot, login.given = slot, given
 	if len(args) > 1 && args[0] == "completion" && args[1] == "__complete" {
 		slot, args = cutSlotForCompletion(root, args)
 	}
@@ -76,7 +78,20 @@ func refuseInSlot(root *ffcli.Command) {
 		case "exit-node":
 			refuse(&c, useExitNode)
 		case "switch":
-			refuse(&c, "an extra slot has only one account; to use another one, run 'tailscale logout' and then 'tailscale login'")
+			// Without this, a slot that doesn't use its login could neither
+			// connect nor be freed. Logging out needs the login in use.
+			exec := c.Exec
+			c.Subcommands = nil
+			c.Exec = func(ctx context.Context, args []string) error {
+				current, _, err := localClient.ProfileStatus(ctx)
+				if err != nil {
+					return err
+				}
+				if current.ID != "" {
+					return errors.New("an extra slot has only one account; to use another one, run 'tailscale logout' and then 'tailscale login'")
+				}
+				return exec(ctx, args)
+			}
 		case "update":
 			refuse(&c, "an update is for all tailnets on this host; to do that, leave out --slot")
 		case "up", "login", "set":
@@ -100,9 +115,8 @@ func refuseInSlot(root *ffcli.Command) {
 
 // cutSlot removes --slot from args, wherever it stands among the subcommands of
 // root and their flags. Without one, it returns slot 0.
-func cutSlot(root *ffcli.Command, args []string) (_ tsaddr.Slot, rest []string, _ error) {
-	var slot tsaddr.Slot
-	given, socket := false, false
+func cutSlot(root *ffcli.Command, args []string) (slot tsaddr.Slot, given bool, rest []string, _ error) {
+	socket := false
 	cmd := root
 	for len(args) > 0 {
 		arg := args[0]
@@ -122,7 +136,7 @@ func cutSlot(root *ffcli.Command, args []string) (_ tsaddr.Slot, rest []string, 
 					look = args[:min(2, len(args))]
 				}
 				if hasSlotFlag(look) {
-					return 0, nil, fmt.Errorf("--slot must come before %q", arg)
+					return 0, false, nil, fmt.Errorf("--slot must come before %q", arg)
 				}
 				break
 			}
@@ -143,17 +157,17 @@ func cutSlot(root *ffcli.Command, args []string) (_ tsaddr.Slot, rest []string, 
 			continue
 		}
 		if n > len(args) {
-			return 0, nil, errors.New("--slot needs a number")
+			return 0, false, nil, errors.New("--slot needs a number")
 		}
 		if n == 2 {
 			val = args[1]
 		}
 		s, err := tsaddr.ParseSlot(val)
 		if err != nil {
-			return 0, nil, fmt.Errorf("--slot: %w", err)
+			return 0, false, nil, fmt.Errorf("--slot: %w", err)
 		}
 		if given && s != slot {
-			return 0, nil, fmt.Errorf("--slot is given twice, as %d and %d", slot, s)
+			return 0, false, nil, fmt.Errorf("--slot is given twice, as %d and %d", slot, s)
 		}
 		slot, given = s, true
 		args = args[n:]
@@ -161,9 +175,9 @@ func cutSlot(root *ffcli.Command, args []string) (_ tsaddr.Slot, rest []string, 
 	if given && socket {
 		// Messages would name the slot, but the command would go to
 		// whatever is at the socket.
-		return 0, nil, errors.New("--slot and --socket can't be used together")
+		return 0, false, nil, errors.New("--slot and --socket can't be used together")
 	}
-	return slot, append(rest, args...), nil
+	return slot, given, append(rest, args...), nil
 }
 
 // cutSlotForCompletion is cutSlot for "completion __complete -- words...", which
@@ -175,7 +189,7 @@ func cutSlotForCompletion(root *ffcli.Command, args []string) (_ tsaddr.Slot, re
 	if start == 0 || start > last {
 		return 0, args
 	}
-	slot, words, err := cutSlot(root, args[start:last])
+	slot, _, words, err := cutSlot(root, args[start:last])
 	if err != nil {
 		return 0, args // The command line isn't finished.
 	}

@@ -1,0 +1,254 @@
+// Copyright (c) Tailscale Inc & contributors
+// SPDX-License-Identifier: BSD-3-Clause
+
+//go:build !android
+
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+
+	"tailscale.com/ipn"
+	"tailscale.com/tailcfg"
+	"tailscale.com/tstest"
+)
+
+// fakeSlots stands in for the tailscaleds of a host, running and not.
+type fakeSlots struct {
+	t       *testing.T
+	dir     string
+	changes []string // requests that could have changed something
+}
+
+func newFakeSlots(t *testing.T) *fakeSlots {
+	t.Helper()
+	f := &fakeSlots{t: t, dir: t.TempDir()}
+	path := func(slot int, name string) string { return filepath.Join(f.dir, fmt.Sprint(name, slot)) }
+	tstest.Replace(t, &slotSocket, func(slot int) string { return path(slot, "sock") })
+	tstest.Replace(t, &slotStateFile, func(slot int) string { return path(slot, "state") })
+	t.Setenv("PATH", f.dir) // which has no systemctl
+	return f
+}
+
+// running adds a slot whose tailscaled answers with status. If logins is nil, this
+// user has no right to see them. The last one is in use, except with freeStatus.
+func (f *fakeSlots) running(slot int, status string, logins []ipn.LoginProfile) {
+	f.t.Helper()
+	ln, err := net.Listen("unix", slotSocket(slot))
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method != "GET":
+			f.changes = append(f.changes, r.Method+" "+r.URL.Path)
+			http.Error(w, "write access denied", http.StatusForbidden)
+		case r.URL.Path == "/localapi/v0/status":
+			fmt.Fprint(w, status)
+		case logins == nil:
+			http.Error(w, "profiles access denied", http.StatusForbidden)
+		case r.URL.Path == "/localapi/v0/profiles/current":
+			var current ipn.LoginProfile
+			if len(logins) > 0 && status != freeStatus {
+				current = logins[len(logins)-1]
+			}
+			json.NewEncoder(w).Encode(current)
+		case r.URL.Path == "/localapi/v0/profiles/":
+			json.NewEncoder(w).Encode(logins)
+		}
+	})}
+	go srv.Serve(ln)
+	f.t.Cleanup(func() { srv.Close() })
+}
+
+// saved adds a slot whose tailscaled doesn't run.
+func (f *fakeSlots) saved(slot int, state string, mode os.FileMode) {
+	f.t.Helper()
+	if err := os.WriteFile(slotStateFile(slot), []byte(state), mode); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// run runs a command, and returns what it prints and its error.
+func (f *fakeSlots) run(args string) string {
+	f.t.Helper()
+	restoreAfterSlot(f.t)
+	freshCommands(f.t)
+	var out bytes.Buffer
+	Stdout, Stderr = &out, &out
+	localClient.Socket = slotSocket(0)
+	f.changes = nil
+	if err := RunWithContext(context.Background(), strings.Fields(args)); err != nil {
+		fmt.Fprintf(&out, "error: %v\n", err)
+	}
+	return out.String()
+}
+
+func testLogin(id, tailnet, account, server string) ipn.LoginProfile {
+	return ipn.LoginProfile{
+		ID:             ipn.ProfileID(id),
+		Key:            ipn.StateKey("profile-" + id),
+		NetworkProfile: ipn.NetworkProfile{MagicDNSName: tailnet, DomainName: account},
+		UserProfile:    tailcfg.UserProfile{LoginName: account},
+		ControlURL:     server,
+	}
+}
+
+// testState returns the content of a state file with these logins. The last one is
+// in use.
+func testState(t *testing.T, logins ...ipn.LoginProfile) string {
+	t.Helper()
+	profiles := map[ipn.ProfileID]ipn.LoginProfile{}
+	state := map[ipn.StateKey][]byte{"_machinekey": []byte("x")}
+	for _, p := range logins {
+		profiles[p.ID] = p
+		state[ipn.CurrentProfileStateKey] = []byte(p.Key)
+	}
+	var err error
+	if state[ipn.KnownProfilesStateKey], err = json.Marshal(profiles); err != nil {
+		t.Fatal(err)
+	}
+	b, err := json.Marshal(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+const (
+	runningStatus = `{"BackendState":"Running","HaveNodeKey":true,"CurrentTailnet":{"Name":"example.com","MagicDNSSuffix":"main.ts.net"},"Self":{"UserID":1},"User":{"1":{"LoginName":"alice@example.com"}}}`
+	// After a restart, a tailscaled that is down doesn't know this.
+	stoppedStatus = `{"BackendState":"Stopped","HaveNodeKey":true}`
+	freeStatus    = `{"BackendState":"NeedsLogin"}`
+)
+
+func TestLoginStatus(t *testing.T) {
+	f := newFakeSlots(t)
+	f.running(0, runningStatus, []ipn.LoginProfile{testLogin("a", "other.ts.net", "bob@example.com", ""), testLogin("b", "main.ts.net", "alice@example.com", "")})
+	f.saved(1, testState(t, testLogin("c", "old.ts.net", "old@work.example", ""), testLogin("d", "work.ts.net", "alice@work.example", "")), 0600)
+	f.running(2, freeStatus, []ipn.LoginProfile{})
+	f.saved(4, testState(t), 0600)
+	f.saved(5, "", 0600)
+	f.saved(6, strings.Replace(testState(t, testLogin("e", "left.ts.net", "alice@left.example", "")), "_current-profile", "_x", 1), 0600)
+	f.saved(7, `{"key":{"Private":"x"},"nonce":"","data":""}`, 0600)
+	f.running(8, freeStatus, []ipn.LoginProfile{testLogin("f", "unused.ts.net", "bob@example.com", "")})
+	want := `SLOT  TAILNET        ACCOUNT             STATE
+0     main.ts.net    alice@example.com   connected
+0     other.ts.net   bob@example.com     not in use; to use it, run 'tailscale switch a'
+1     work.ts.net    alice@work.example  service not running
+1     old.ts.net     old@work.example    not in use
+2     -              -                   no login
+6     left.ts.net    alice@left.example  not in use; to use it, run 'tailscale --slot=6 switch e'
+7     ?              ?                   service not running
+8     unused.ts.net  bob@example.com     not in use; to use it, run 'tailscale --slot=8 switch f'
+`
+	got := f.run("login status")
+	if !strings.HasPrefix(got, want) || !strings.Contains(got, "about slot 7: its service isn't running, and "+slotStateFile(7)+" is encrypted or damaged") {
+		t.Errorf("login status printed\n%s\nwant\n%s", got, want)
+	}
+}
+
+// TestLoginStatusWithoutRights checks what someone who can't change tailscaled sees.
+func TestLoginStatusWithoutRights(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read all files")
+	}
+	f := newFakeSlots(t)
+	f.running(0, stoppedStatus, nil)
+	f.running(1, runningStatus, nil)
+	f.running(2, freeStatus, nil)
+	f.saved(3, testState(t), 0)
+	got := f.run("login status")
+	for _, want := range []string{
+		"0     ?            ?                  stopped\n",
+		"1     main.ts.net  alice@example.com  connected\n",
+		"2     ?            ?                  needs login\n",
+		"3     ?            ?                  service not running\n",
+		"about slot 0: ",
+		"about slot 2: ",
+		"about slot 3: open " + slotStateFile(3) + ": permission denied\n",
+		"Use 'sudo tailscale login status' to see more.",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("login status printed\n%s\nwant %q", got, want)
+		}
+	}
+	if strings.Contains(got, "about slot 1") || len(f.changes) > 0 {
+		t.Errorf("login status printed\n%s\nand did %q", got, f.changes)
+	}
+}
+
+// TestLoginStatusSlot0Stopped checks that slot 0 never looks free when its tailscaled
+// doesn't run, because a file can't tell.
+func TestLoginStatusSlot0Stopped(t *testing.T) {
+	path := slotStateFile(0)
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	if again := slotStateFile(0); path != "/var/lib/tailscale/tailscaled.state" || again != path {
+		t.Errorf("slot 0's state is in %s or %s", path, again)
+	}
+
+	f := newFakeSlots(t)
+	for _, tt := range []struct {
+		name string
+		file func()
+		row  string
+		note string
+	}{
+		{"no-file", func() {}, "?  ?  service not running", "there is no login in "},
+		{"no-login", func() { f.saved(0, testState(t), 0600) }, "?  ?  service not running", "there is no login in "},
+		{"login", func() { f.saved(0, testState(t, testLogin("a", "main.ts.net", "alice", "")), 0600) }, "main.ts.net  alice  service not running", ""},
+		{"no-rights", func() {
+			if err := os.Chmod(slotStateFile(0), 0); err != nil {
+				t.Fatal(err)
+			}
+		}, "?  ?  service not running", "permission denied"},
+	} {
+		if tt.name == "no-rights" && os.Geteuid() == 0 {
+			continue // root can read all files
+		}
+		tt.file()
+		got := f.run("login status")
+		row := regexp.MustCompile("(?m)^0 +" + strings.ReplaceAll(regexp.QuoteMeta(tt.row), "  ", " +") + "$")
+		if !row.MatchString(got) || !strings.Contains(got, tt.note) || strings.Contains(got, "about slot 0") != (tt.note != "") {
+			t.Errorf("%s: login status printed\n%s\nwant %q and %q", tt.name, got, tt.row, tt.note)
+		}
+	}
+}
+
+// TestSlotSwitch checks that an extra slot can start to use a saved login, but not
+// change to another one.
+func TestSlotSwitch(t *testing.T) {
+	f := newFakeSlots(t)
+	a, b := testLogin("a", "a.ts.net", "alice@example.com", ""), testLogin("b", "b.ts.net", "bob@example.com", "")
+	f.running(1, runningStatus, []ipn.LoginProfile{a, b})
+	f.running(2, freeStatus, []ipn.LoginProfile{a, b})
+	for _, args := range []string{"switch", "switch a", "switch --list", "switch remove a"} {
+		if got := f.run("--slot=1 " + args); !strings.Contains(got, "'tailscale --slot=1 logout' and then 'tailscale --slot=1 login'") || len(f.changes) > 0 {
+			t.Errorf("%s: printed\n%s\nand did %q", args, got, f.changes)
+		}
+	}
+	if got := f.run("--slot=2 switch --list"); !strings.Contains(got, "alice@example.com") || strings.Contains(got, "error") {
+		t.Errorf("with no login in use, switch --list printed\n%s", got)
+	}
+}
+
+// TestLoginUnknownWord checks that a mistyped "login status" changes nothing.
+func TestLoginUnknownWord(t *testing.T) {
+	f := newFakeSlots(t)
+	f.running(0, runningStatus, []ipn.LoginProfile{testLogin("a", "main.ts.net", "alice@example.com", "")})
+	for _, args := range []string{"login stauts", "login --slot=0 stauts", "login --accept-routes stauts", "login status now"} {
+		if got := f.run(args); !strings.Contains(got, "error: tailscale login") || len(f.changes) > 0 {
+			t.Errorf("%s printed\n%s\nand did %q", args, got, f.changes)
+		}
+	}
+}

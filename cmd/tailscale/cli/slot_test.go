@@ -61,9 +61,9 @@ func TestCutSlot(t *testing.T) {
 		{"nosuchcommand", 0, "nosuchcommand"},
 		{"status --nosuchflag --slot=1", 1, "status --nosuchflag"},
 	} {
-		slot, rest, err := cutSlot(newRootCmd(), strings.Fields(tt.args))
-		if got := strings.Join(rest, " "); err != nil || slot != tt.slot || got != tt.rest {
-			t.Errorf("%q: slot %d, %q, %v; want slot %d, %q", tt.args, slot, got, err, tt.slot, tt.rest)
+		slot, given, rest, err := cutSlot(newRootCmd(), strings.Fields(tt.args))
+		if got := strings.Join(rest, " "); err != nil || slot != tt.slot || given != (tt.args != tt.rest) || got != tt.rest {
+			t.Errorf("%q: slot %d, given: %v, %q, %v; want slot %d, %q", tt.args, slot, given, got, err, tt.slot, tt.rest)
 		}
 	}
 
@@ -83,7 +83,7 @@ func TestCutSlot(t *testing.T) {
 		{"--slot=3 --socket=/x ip", "can't be used together"},
 		{"--socket=/x ip --slot=3", "can't be used together"},
 	} {
-		if slot, rest, err := cutSlot(newRootCmd(), strings.Fields(tt.args)); err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+		if slot, _, rest, err := cutSlot(newRootCmd(), strings.Fields(tt.args)); err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 			t.Errorf("%q: slot %d, %q, %v; want an error with %q", tt.args, slot, rest, err, tt.wantErr)
 		}
 	}
@@ -118,7 +118,7 @@ func TestSlotEverySubcommand(t *testing.T) {
 		n++
 		path := strings.Fields(w.Path())[1:] // without "tailscale"
 		for _, args := range [][]string{append([]string{"--slot=1"}, path...), append(slices.Clone(path), "--slot=1")} {
-			if slot, rest, err := cutSlot(newRootCmd(), args); err != nil || slot != 1 || !slices.Equal(rest, path) {
+			if slot, _, rest, err := cutSlot(newRootCmd(), args); err != nil || slot != 1 || !slices.Equal(rest, path) {
 				t.Errorf("%q: slot %d, %q, %v; want slot 1, %q", args, slot, rest, err, path)
 			}
 		}
@@ -317,10 +317,6 @@ func TestSlotRefuses(t *testing.T) {
 		{"exit-node list", leaveOut},
 		{"exit-node list --filter=x", leaveOut},
 		{"exit-node suggest", leaveOut},
-		{"switch", "'tailscale --slot=1 logout' and then 'tailscale --slot=1 login'"},
-		{"switch other", "'tailscale --slot=1 logout'"},
-		{"switch --list", "'tailscale --slot=1 logout'"},
-		{"switch remove other", "'tailscale --slot=1 logout'"},
 		{"update --yes --dry-run", leaveOut},
 
 		{"up --exit-node=100.64.0.1", leaveOut},
@@ -352,7 +348,7 @@ func TestSlotRefuses(t *testing.T) {
 		{"status", ""},
 	} {
 		for _, slot := range []string{"0", "1"} {
-			if cmd, _, _ := strings.Cut(tt.args, " "); slot == "0" && (tt.args == "exit-node" || cmd == "switch" || cmd == "update") {
+			if cmd, _, _ := strings.Cut(tt.args, " "); slot == "0" && (tt.args == "exit-node" || cmd == "update") {
 				continue // exits, or doesn't ask tailscaled
 			}
 			restoreAfterSlot(t)
