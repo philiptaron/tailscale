@@ -32,6 +32,10 @@ func dialRTNL() (*rtnl, error) {
 
 func (c *rtnl) Close() error { return c.conn.Close() }
 
+// rtnlFault, if non-nil, makes a change fail if it returns an error. It's for
+// tests.
+var rtnlFault func(netlink.Message) error
+
 // change asks the kernel for a change, and waits until it's done. The header is
 // the one for this type of message.
 func (c *rtnl) change(typ netlink.HeaderType, flags netlink.HeaderFlags, header []byte, attrs func(*netlink.AttributeEncoder)) error {
@@ -47,6 +51,11 @@ func (c *rtnl) change(typ netlink.HeaderType, flags netlink.HeaderFlags, header 
 			return err
 		}
 		m.Data = append(m.Data[:len(header):len(header)], b...)
+	}
+	if rtnlFault != nil {
+		if err := rtnlFault(m); err != nil {
+			return err
+		}
 	}
 	_, err := c.conn.Execute(m)
 	return err

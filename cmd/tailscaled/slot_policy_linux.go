@@ -88,7 +88,9 @@ func removeSlotPolicy(s tsaddr.Slot) error {
 	for _, family := range []uint8{unix.AF_INET, unix.AF_INET6} {
 		for _, rule := range slices.Backward(slotRules(s)) {
 			if err := conn.deleteRule(family, rule); err != nil {
+				// Leave the rest, because this one needs it.
 				errs = append(errs, err)
+				break
 			}
 		}
 		err := conn.deleteAll(unix.RTM_GETROUTE, unix.RTM_DELROUTE, family, func(o rtnlObject) bool {

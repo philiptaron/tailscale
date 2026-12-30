@@ -6,6 +6,7 @@
 package main
 
 import (
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -55,6 +56,57 @@ func addSlot1Policy(t *testing.T) {
 			F rule add pref 4101 nop protocol kernel
 			F rule add pref 3901 iif tailscale0 goto 4101 protocol kernel
 			F rule add pref 4001 fwmark 0/0xff0000 lookup 4001 protocol kernel`, "F", family))
+	}
+}
+
+// setRTNLFault makes changes to the host's addresses, routes and rules fail when f
+// returns an error for them.
+func setRTNLFault(t *testing.T, f func(netlink.Message) error) {
+	rtnlFault = f
+	t.Cleanup(func() { rtnlFault = nil })
+}
+
+// TestRemoveSlotPolicyFailure checks that a lookup rule which can't be removed
+// keeps the rules that hold back the main tailnet's forwarded traffic.
+func TestRemoveSlotPolicyFailure(t *testing.T) {
+	if !onPrivateHost(t) {
+		return
+	}
+	for _, tt := range []struct {
+		family uint8
+		flag   string
+	}{{unix.AF_INET, "-4"}, {unix.AF_INET6, "-6"}} {
+		none := ip(t, "-4 rule show\n-6 rule show")
+		addSlot1Policy(t)
+		rules := ip(t, tt.flag+" rule show")
+		errFault := errors.New("no")
+		setRTNLFault(t, func(m netlink.Message) error {
+			if m.Header.Type == unix.RTM_DELRULE && m.Data[0] == tt.family {
+				ad, err := netlink.NewAttributeDecoder(m.Data[unix.SizeofRtMsg:])
+				if err != nil {
+					return err
+				}
+				for ad.Next() {
+					if ad.Type() == unix.FRA_PRIORITY && ad.Uint32() == 4001 {
+						return errFault
+					}
+				}
+			}
+			return nil
+		})
+		if err := removeSlotPolicy(1); !errors.Is(err, errFault) {
+			t.Errorf("%s: got error %v; want %v", tt.flag, err, errFault)
+		}
+		if got := ip(t, tt.flag+" rule show"); got != rules {
+			t.Errorf("%s: rules after a failure to remove the lookup:\n%s\nwant:\n%s", tt.flag, got, rules)
+		}
+		rtnlFault = nil
+		if err := removeSlotPolicy(1); err != nil {
+			t.Fatal(err)
+		}
+		if got := ip(t, "-4 rule show\n-6 rule show"); got != none {
+			t.Errorf("%s: rules after trying again:\n%s\nwant:\n%s", tt.flag, got, none)
+		}
 	}
 }
 
