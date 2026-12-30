@@ -7,6 +7,7 @@ package main
 
 import (
 	"net"
+	"net/netip"
 	"slices"
 	"testing"
 
@@ -59,5 +60,58 @@ func TestHideOtherSlotsInterfaces(t *testing.T) {
 		if !slices.Equal(got, want) {
 			t.Errorf("slot %d with --tun=%s sees %q; want %q", tt.slot, tt.tun, got, want)
 		}
+	}
+}
+
+// TestOwnInterfaceAddresses checks that an extra slot never offers the
+// addresses of its own interface to peers.
+func TestOwnInterfaceAddresses(t *testing.T) {
+	if !onPrivateHost(t) {
+		return
+	}
+	ip(t, `
+		link add eth0 type dummy
+		link set eth0 up
+		addr add 192.168.1.2/24 dev eth0`)
+	for _, name := range []string{"tailscale1", "foo"} {
+		ip(t, "link add "+name+" type dummy\n link set "+name+" up")
+		tstest.Replace(t, &slot, 1)
+		tstest.Replace(t, &args.tunname, name)
+		check := func(want ...string) {
+			t.Helper()
+			ifs, err := netmon.GetInterfaceList()
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := []string{}
+			for _, i := range ifs {
+				if i.Name != name {
+					continue
+				}
+				addrs, err := i.Addrs()
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, a := range addrs {
+					if !a.(*net.IPNet).IP.IsLinkLocalUnicast() {
+						got = append(got, a.String())
+					}
+				}
+			}
+			if !slices.Equal(got, want) {
+				t.Errorf("addresses of %s = %q; want %q", name, got, want)
+			}
+			regular, _, err := netmon.LocalAddresses()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := []netip.Addr{netip.MustParseAddr("192.168.1.2")}; !slices.Equal(regular, want) {
+				t.Errorf("addresses to offer to peers = %v; want %v", regular, want)
+			}
+		}
+		check()
+		ip(t, "addr add 240.57.66.122/32 dev "+name+"\n addr add fd7a:115c:a201::7/128 dev "+name)
+		check("100.121.66.122/32", "fd7a:115c:a1e0::7/128")
+		ip(t, "link del "+name)
 	}
 }
