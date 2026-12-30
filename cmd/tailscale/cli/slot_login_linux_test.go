@@ -396,3 +396,39 @@ func TestLoginAllSlotsUsed(t *testing.T) {
 		t.Errorf("login printed\n%s\nwant it to use slot 63", got)
 	}
 }
+
+func TestFindTailnet(t *testing.T) {
+	const headscale = "https://headscale.example"
+	for _, tt := range []struct {
+		name string
+		a, b ipn.LoginProfile
+		same any // or unknown
+	}{
+		{"same", testLogin("a", "x.ts.net", "alice@example.com", ""), testLogin("b", "x.ts.net", "alice@example.com", ""), true},
+		{"other-account", testLogin("a", "x.ts.net", "alice@example.com", ""), testLogin("b", "x.ts.net", "bob@example.com", ""), true},
+		{"other-tailnet", testLogin("a", "x.ts.net", "alice@example.com", ""), testLogin("b", "y.ts.net", "alice@example.com", ""), false},
+		{"other-server", testLogin("a", "x.ts.net", "alice@example.com", ""), testLogin("b", "x.ts.net", "alice@example.com", headscale), false},
+		{"server-synonym", testLogin("a", "x.ts.net", "a", "https://login.tailscale.com"), testLogin("b", "x.ts.net", "a", ipn.DefaultControlURL), true},
+		{"server-spelling", testLogin("a", "x", "a", headscale), testLogin("b", "x", "a", headscale+"/"), true},
+		{"without-suffix", testLogin("a", "", "example.com", headscale), testLogin("b", "", "example.com", headscale), true},
+		{"no-names", testLogin("a", "", "", ""), testLogin("b", "", "", ""), "unknown"},
+		{"no-name-in-other-slot", testLogin("a", "", "", ""), testLogin("b", "x.ts.net", "a", ""), "unknown"},
+		{"no-name-yet", testLogin("a", "x.ts.net", "a", ""), testLogin("b", "", "", ""), "unknown"},
+		{"no-names-other-server", testLogin("a", "", "", ""), testLogin("b", "", "", headscale), false},
+	} {
+		slots := []slotInfo{{slot: 0}, {slot: 1, logins: []ipn.LoginProfile{testLogin("z", "z.ts.net", "z", ""), tt.a}}, {slot: 2, logins: []ipn.LoginProfile{tt.b}}}
+		other, unknown := findTailnet(slots, 2)
+		var same any = other != nil && other.slot == 1
+		if other == nil && len(unknown) == 1 && unknown[0].slot == 1 && unknown[0].err != nil {
+			same = "unknown"
+		}
+		if same != tt.same || other != nil && len(unknown) > 0 {
+			t.Errorf("%s: found %+v, unknown: %+v; want slot 1: %v", tt.name, other, unknown, tt.same)
+		}
+	}
+
+	slots := []slotInfo{{slot: 0, err: os.ErrPermission}, {slot: 1, logins: []ipn.LoginProfile{testLogin("a", "x", "x", "")}}}
+	if other, unknown := findTailnet(slots, 1); other != nil || len(unknown) != 1 {
+		t.Errorf("found %v, %v; want slot 0 to be unknown", other, unknown)
+	}
+}

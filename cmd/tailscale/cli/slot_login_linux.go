@@ -95,8 +95,11 @@ func (sl *slotLogin) login(ctx context.Context, args []string) error {
 		// The stock command says so only after it has left the tailnet.
 		return fmt.Errorf("tailscale login: unknown subcommand: %s", args[0])
 	}
-	if sl.socketGiven() || sl.given && sl.slot == 0 {
+	if sl.socketGiven() {
 		return sl.stock.Exec(ctx, args)
+	}
+	if sl.given && sl.slot == 0 {
+		return sl.loginSlot0(ctx)
 	}
 
 	slots := readSlots(ctx)
@@ -124,7 +127,7 @@ func (sl *slotLogin) login(ctx context.Context, args []string) error {
 			continue
 		}
 		if i == 0 {
-			return sl.stock.Exec(ctx, args)
+			return sl.loginSlot0(ctx)
 		}
 		if err := refuseFlagsInSlot(sl.stock.FlagSet, fmt.Sprintf("this login is for slot %d, because the main tailnet has one", i)); err != nil {
 			return err
@@ -190,6 +193,24 @@ func redactSecretArgs(args []string) []string {
 		}
 	}
 	return out
+}
+
+// loginSlot0 is the stock command. If it wasn't --slot that chose slot 0, that had
+// no login before.
+func (sl *slotLogin) loginSlot0(ctx context.Context) error {
+	loginErr := sl.stock.Exec(ctx, nil)
+	if !sl.given {
+		// Even after an error, it may have a login, as in loginExtraSlot.
+		_, err := logoutIfElsewhere(ctx, readSlots(ctx), 0)
+		return cmp.Or(err, loginErr)
+	}
+	if loginErr != nil {
+		return loginErr
+	}
+	if other, _ := findTailnet(readSlots(ctx), 0); other != nil {
+		errf("Slot %d is in this tailnet too. To make slot %d leave it, run '%s'.\n", other.slot, other.slot, other.command("logout"))
+	}
+	return nil
 }
 
 // loginExtraSlot logs in to a slot that has no login, and that localClient is
@@ -263,18 +284,46 @@ func (sl *slotLogin) loginExtraSlot(ctx context.Context, info slotInfo) error {
 	loginErr := sl.stock.Exec(ctx, nil)
 	Fatalf = exit
 
-	if loginErr != nil {
-		if len(readSlot(cleanupCtx, slot).logins) == 0 {
+	slots := readSlots(cleanupCtx)
+	if loginErr != nil && len(slots[slot].logins) == 0 {
+		undo()
+		return interrupted(loginErr)
+	}
+	// It may have a login even after an error, for example while an admin of the
+	// tailnet has yet to approve this machine.
+	if done, err := logoutIfElsewhere(cleanupCtx, slots, slot); err != nil {
+		if done {
 			undo()
-			return interrupted(loginErr)
 		}
-		// For example, an admin of the tailnet has yet to approve this machine.
+		return err
+	}
+	if loginErr != nil {
 		return fmt.Errorf("slot %d has a login, but isn't connected yet: %w", slot, loginErr)
 	}
 	if out, err := systemctl(ctx, "show", "--property=WantedBy", "--property=RequiredBy", "--value", unit); err == nil && out == "" {
 		errf("Slot %d doesn't start at boot. To change that, run 'sudo systemctl enable tailscaled@%d', or on NixOS, change the configuration.\n", slot, slot)
 	}
 	return nil
+}
+
+// logoutIfElsewhere undoes the login of a slot, which localClient is for, if
+// another slot is in the same tailnet. Then it returns an error, and whether it
+// could undo it.
+func logoutIfElsewhere(ctx context.Context, slots []slotInfo, slot tsaddr.Slot) (done bool, _ error) {
+	info := slots[slot]
+	other, unknown := findTailnet(slots, slot)
+	if other == nil {
+		for _, u := range unknown {
+			errf("Can't tell whether slot %d is in the same tailnet: %v\n", u.slot, u.err)
+		}
+		return false, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if err := localClient.Logout(ctx); err != nil {
+		return false, fmt.Errorf("slot %d is in %s already, but undoing this login failed: %w\nTry '%s'", other.slot, info.tailnet(), err, info.command("logout"))
+	}
+	return true, fmt.Errorf("slot %d is in %s already, so this login was undone", other.slot, info.tailnet())
 }
 
 func (sl *slotLogin) status(ctx context.Context, args []string) error {
@@ -535,6 +584,49 @@ func awaitSlot(ctx context.Context, slot tsaddr.Slot) (slotInfo, error) {
 		}
 	}
 	return slotInfo{}, fmt.Errorf("the tailscaled of slot %d has started, but doesn't answer at %s", slot, slotSocket(int(slot)))
+}
+
+// findTailnet returns another slot in the tailnet that the given one is in, or
+// nil. It also returns the slots that it can't tell this about.
+func findTailnet(slots []slotInfo, slot tsaddr.Slot) (same *slotInfo, unknown []slotInfo) {
+	if len(slots[slot].logins) == 0 {
+		return nil, nil
+	}
+	own := tailnetID(slots[slot].logins[0])
+	for i, info := range slots {
+		if info.slot == slot {
+			continue
+		}
+		for _, p := range info.logins {
+			if info.err != nil {
+				break
+			}
+			switch id := tailnetID(p); {
+			case id.server != own.server:
+			case id.name == "" || own.name == "":
+				info.err = errors.New("tailscaled doesn't know the names of both yet")
+			case id == own && same == nil:
+				same = &slots[i]
+			}
+		}
+		if info.err != nil {
+			unknown = append(unknown, info)
+		}
+	}
+	return same, unknown
+}
+
+// tailnetID identifies the tailnet of a login. Saved logins don't have the ID that
+// the control server uses. But each tailnet of a server has a DNS suffix of its own.
+// The name is empty in logins from before tailscaled saved it. A new login doesn't show
+// up before it has one.
+func tailnetID(p ipn.LoginProfile) (id struct{ server, name string }) {
+	id.server = strings.TrimSuffix(p.ControlURL, "/")
+	if id.server == "" || ipn.IsLoginServerSynonym(id.server) {
+		id.server = ipn.DefaultControlURL
+	}
+	id.name = cmp.Or(p.NetworkProfile.MagicDNSName, p.NetworkProfile.DomainName)
+	return id
 }
 
 func slotUnit(slot tsaddr.Slot) string { return fmt.Sprintf("tailscaled@%d.service", slot) }

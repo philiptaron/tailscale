@@ -23,11 +23,13 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
 	"golang.org/x/sys/unix"
+	"tailscale.com/tailcfg"
 	"tailscale.com/tstest"
 	"tailscale.com/types/key"
 )
@@ -327,6 +329,13 @@ func TestSlotLogin(t *testing.T) {
 		return tn
 	}
 	main, third := newTailnet("main"), newTailnet("third")
+	var holdMaps atomic.Pointer[chan struct{}]
+	main.control.HoldMapRequest = func(*tailcfg.MapRequest) func() {
+		if hold := holdMaps.Load(); hold != nil {
+			<-*hold
+		}
+		return nil
+	}
 	// As with Tailscale's own server, two tailnets are on the same one.
 	work := &testTailnet{main.control, "work"}
 	named := map[key.NodePublic]bool{}
@@ -546,7 +555,30 @@ func TestSlotLogin(t *testing.T) {
 	slot1 = systemd.daemon("1")
 	saved[slot1] = slot1.savedLogin(t)
 
-	// It gets the next slot.
+	// A tailnet can't have two slots.
+	out, err = run(loginTo(work), work)
+	if err == nil {
+		t.Error("two slots are in the same tailnet")
+	}
+	contains("login to the same tailnet", out, "slot 1 is in work.ts.net already, so this login was undone")
+	calls("login to the same tailnet", "start 2, stop 2")
+	unchanged("login to the same tailnet")
+	status(connected0, account+"connected")
+
+	// Until the control server has named the tailnet, there is no login.
+	hold := make(chan struct{})
+	holdMaps.Store(&hold)
+	out, err = run(loginTo(work)+" --timeout=3s", work)
+	if err == nil {
+		t.Errorf("login succeeded before it is known which tailnet it is for: %s", out)
+	}
+	holdMaps.Store(nil)
+	close(hold)
+	calls("login that waits for a tailnet", "start 2, stop 2")
+	unchanged("login that waits for a tailnet")
+	status(connected0, account+"connected")
+
+	// But another control server can have one with the same name.
 	other := newTailnet("work")
 	systemd.setAtBoot("2")
 	if out := mustRun(loginTo(other), other); strings.Contains(out, "at boot") {
@@ -762,6 +794,7 @@ func TestSlotLogin(t *testing.T) {
 	mustRun("--socket=/run/tailscale/tailscaled.sock "+loginTo(fifth), fifth)
 	accounts("main.ts.net", "third.ts.net", "fifth.ts.net")
 	contains("login status", mustRun("login status", nil), "fifth.ts.net", "main.ts.net", "not in use; to use it, run 'tailscale switch ")
+	contains("login to another slot's tailnet", mustRun("--slot=0 "+loginTo(other), other), "Slot 2 is in this tailnet too. To make slot 2 leave it, run 'tailscale --slot=2 logout'.")
 	calls("login --slot=0", "")
 
 	// Slot 0 is free once it has left all its tailnets.
@@ -772,7 +805,7 @@ func TestSlotLogin(t *testing.T) {
 	}
 	contains("login with accounts in slot 0", out, "in slot 4.", "Slot 0, ", ", not in use): tailscale switch ")
 	calls("login with accounts in slot 0", "start 4, stop 4")
-	accounts("main.ts.net", "third.ts.net")
+	accounts("main.ts.net", "third.ts.net", "fifth.ts.net")
 	_, all, err := slot0.ProfileStatus(t.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -782,6 +815,16 @@ func TestSlotLogin(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	out, err = run(loginTo(work), work)
+	if err == nil {
+		t.Error("slots 0 and 1 are in the same tailnet")
+	}
+	contains("login to slot 1's tailnet", out, "slot 1 is in work.ts.net already, so this login was undone")
+	out, err = run(loginTo(approve)+" --timeout=3s", approve)
+	if err == nil {
+		t.Error("slots 0 and 3 are in the same tailnet")
+	}
+	contains("login to slot 3's tailnet", out, "slot 3 is in approve.ts.net already, so this login was undone")
 	accounts()
 	if out := mustRun(loginTo(main), main); strings.Contains(strings.ToLower(out), "slot") {
 		t.Errorf("login to a free slot 0 printed\n%s\nwant nothing about slots", out)
