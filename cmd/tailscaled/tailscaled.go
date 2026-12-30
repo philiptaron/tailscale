@@ -286,6 +286,8 @@ store state on filesystem.`)
 		os.Exit(0)
 	}
 
+	applySlot()
+
 	if runtime.GOOS == "darwin" && os.Getuid() != 0 && !strings.Contains(args.tunname, "userspace-networking") && !args.cleanUp {
 		log.SetFlags(0)
 		log.Fatalf("tailscaled requires root; use sudo tailscaled (or use --tun=userspace-networking)")
@@ -516,7 +518,9 @@ func run() (err error) {
 	}
 
 	var publicLogID logid.PublicID
-	if buildfeatures.HasLogTail {
+	// Don't start logtail to clean up an extra slot. Without systemd, it would
+	// use slot 0's directory and log ID. Since 1.107, no slot does.
+	if buildfeatures.HasLogTail && (!args.cleanUp || slot == 0) {
 		logpolicy.GetLogTarget.Set(func() string {
 			target, _ := sys.PolicyClientOrDefault().GetString(pkey.LogTarget, "")
 			return target

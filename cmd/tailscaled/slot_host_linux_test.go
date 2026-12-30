@@ -21,9 +21,9 @@ import (
 var ipCommand string
 
 // onPrivateHost reports whether the test runs as root on what looks like a host
-// of its own. That has its own network stack and empty /run and /var/lib, and is
-// otherwise read-only. If not, it runs the calling test again on one and returns
-// false.
+// of its own. That has its own network stack and empty /etc, /run and /var/lib,
+// and is otherwise read-only. If not, it runs the calling test again on one and
+// returns false.
 //
 // It needs no privileges, only a kernel that lets anyone make namespaces.
 func onPrivateHost(t *testing.T) bool {
@@ -66,6 +66,7 @@ func onPrivateHost(t *testing.T) bool {
 		t.Skipf("can't make the filesystem read-only here: %v", err)
 	}
 	for _, m := range []struct{ fs, dir, data string }{
+		{"tmpfs", "/etc", "mode=0755"},
 		{"tmpfs", "/run", "mode=0755"},
 		{"tmpfs", "/var/lib", "mode=0755"},
 		{"sysfs", "/sys", ""}, // which lists the interfaces
@@ -76,6 +77,16 @@ func onPrivateHost(t *testing.T) bool {
 		}
 		if err != nil {
 			t.Fatalf("mounting %s: %v", m.dir, err)
+		}
+	}
+	// tailscaled opens the TPM if there is one.
+	tpms, err := filepath.Glob("/dev/tpm*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tpm := range tpms {
+		if err := unix.Mount("/dev/null", tpm, "", unix.MS_BIND, ""); err != nil {
+			t.Skipf("can't hide %s here: %v", tpm, err)
 		}
 	}
 	ip(t, "link set lo up")
