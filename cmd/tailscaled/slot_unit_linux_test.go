@@ -50,7 +50,7 @@ func TestSlotUnit(t *testing.T) {
 	same := func(lines []string) (ret []string) {
 		for _, line := range lines {
 			switch name, _, _ := strings.Cut(line, "="); name {
-			case "Description", "Environment", "EnvironmentFile", "ExecStart", "ExecStopPost", "WantedBy":
+			case "Description", "Environment", "EnvironmentFile", "ExecStart", "ExecStopPost":
 			default:
 				ret = append(ret, strings.ReplaceAll(line, "tailscale-%i", "tailscale"))
 			}
