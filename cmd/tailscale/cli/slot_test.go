@@ -6,12 +6,21 @@
 package cli
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"io"
+	"io/fs"
+	"log"
+	"net"
+	"net/http"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
+	"tailscale.com/client/local"
 	"tailscale.com/net/tsaddr"
 	"tailscale.com/paths"
 	"tailscale.com/tstest"
@@ -100,11 +109,24 @@ func TestSlotEverySubcommand(t *testing.T) {
 	}
 }
 
-func TestSlotSocket(t *testing.T) {
-	socket, only := localClient.Socket, localClient.UseSocketOnly
-	t.Cleanup(func() { localClient.Socket, localClient.UseSocketOnly = socket, only })
+// restoreAfterSlot undoes what RunWithContext does with a --slot.
+func restoreAfterSlot(t *testing.T) {
+	t.Helper()
+	tstest.Replace(t, &outputSlot, nil)
 	tstest.Replace(t, &Stdout, io.Discard)
+	tstest.Replace(t, &Stderr, io.Discard)
+	logs := log.Writer()
+	reset := func() {
+		localClient = local.Client{Socket: paths.DefaultTailscaledSocket()}
+		log.SetOutput(logs)
+	}
+	reset()
+	t.Cleanup(reset)
+}
 
+func TestSlotSocket(t *testing.T) {
+	restoreAfterSlot(t)
+	socket, only := localClient.Socket, localClient.UseSocketOnly
 	for _, tt := range []struct {
 		args   string
 		socket string
@@ -123,5 +145,133 @@ func TestSlotSocket(t *testing.T) {
 		if localClient.Socket != tt.socket || localClient.UseSocketOnly != tt.only {
 			t.Errorf("%q: socket %q, only = %v; want %q, %v", tt.args, localClient.Socket, localClient.UseSocketOnly, tt.socket, tt.only)
 		}
+	}
+}
+
+func TestSlotNamer(t *testing.T) {
+	restoreAfterSlot(t)
+	nameSlotInOutput(newRootCmd(), 2)
+	for _, tt := range []struct{ in, want string }{
+		{"", ""},
+		{"Stopped; run 'tailscale up' to log in", "Stopped; run 'tailscale --slot=2 up' to log in"},
+		{"use `tailscale exit-node list --filter=` followed", "use `tailscale --slot=2 exit-node list --filter=` followed"},
+		{"Use 'sudo tailscale set --operator=$USER' once.\n", "Use 'sudo tailscale --slot=2 set --operator=$USER' once.\n"},
+		{"/usr/bin/tailscale down", "/usr/bin/tailscale --slot=2 down"},
+		{"tailscale wait && tailscale ip", "tailscale --slot=2 wait && tailscale --slot=2 ip"},
+		{"'tailscale up' or 'tailscale login'", "'tailscale --slot=2 up' or 'tailscale --slot=2 login'"},
+		{"  tailscale up\n  tailscale down\n", "  tailscale --slot=2 up\n  tailscale --slot=2 down\n"},
+		{`{"Health":["run 'tailscale up'"]}`, `{"Health":["run 'tailscale --slot=2 up'"]}`},
+		// These name one already.
+		{"tailscale logout --slot=1", "tailscale logout --slot=1"},
+		{"tailscale --slot=1 logout", "tailscale --slot=1 logout"},
+		// These are about the whole host.
+		{"Run `tailscale update` or `tailscale set --auto-update`", "Run `tailscale update` or `tailscale --slot=2 set --auto-update`"},
+		// These aren't commands.
+		{"https://tailscale.com/s/up", "https://tailscale.com/s/up"},
+		{"the tailscale daemon", "the tailscale daemon"},
+		{"100.64.0.1  tailscale  up", "100.64.0.1  tailscale  up"},
+		{"tailscale up-to-date", "tailscale up-to-date"},
+		{"tailscaled up", "tailscaled up"},
+		{"mytailscale up", "mytailscale up"},
+		{"the tailscale ", "the tailscale "},
+	} {
+		if got := outputSlot.name(tt.in); got != tt.want {
+			t.Errorf("name(%q) = %q; want %q", tt.in, got, tt.want)
+		}
+	}
+}
+
+// fakeTailscaled runs a server in place of tailscaled, for any slot. The function
+// that it returns makes the arguments that run a command with it.
+func fakeTailscaled(t *testing.T, h http.HandlerFunc) (argsFor func(slot, cmd string) []string) {
+	t.Helper()
+	socket := filepath.Join(t.TempDir(), "s")
+	ln, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: h}
+	go srv.Serve(ln)
+	t.Cleanup(func() { srv.Close() })
+	tstest.Replace(t, &slotSocket, func(int) string { return socket })
+	return func(slot, cmd string) []string {
+		args := strings.Fields(cmd)
+		if slot == "0" {
+			return append([]string{"--socket=" + socket}, args...)
+		}
+		return append([]string{"--slot=" + slot}, args...)
+	}
+}
+
+// TestSlotInOutput checks all the ways in which a command can print a message.
+func TestSlotInOutput(t *testing.T) {
+	// It refuses almost everything.
+	argsFor := fakeTailscaled(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/localapi/v0/status" {
+			fmt.Fprint(w, `{"BackendState":"Running","Health":["run 'tailscale up' to log in"]}`)
+			return
+		}
+		http.Error(w, "run 'tailscale set' first", http.StatusForbidden)
+	})
+
+	run := func(slot, cmd string) (stdout string, _ error) {
+		restoreAfterSlot(t)
+		var out bytes.Buffer
+		Stdout, Stderr = &out, &out
+		log.SetOutput(&out)
+		err := RunWithContext(context.Background(), argsFor(slot, cmd))
+		log.Print("log: tailscale up")
+		errf("stderr: tailscale up\n")
+		return out.String(), err
+	}
+	for _, slot := range []string{"0", "3"} {
+		up, set := "tailscale up", "tailscale set"
+		if slot != "0" {
+			up, set = "tailscale --slot=3 up", "tailscale --slot=3 set"
+		}
+		out, err := run(slot, "status")
+		if !strings.Contains(out, "run '"+up+"' to log in") {
+			t.Errorf("slot %s: status printed %q, %v; want %q", slot, out, err, up)
+		}
+		for _, want := range []string{"log: " + up, "stderr: " + up} {
+			if !strings.Contains(out, want) {
+				t.Errorf("slot %s: printed %q; want %q", slot, out, want)
+			}
+		}
+		_, err = run(slot, "metrics")
+		if err == nil || !strings.Contains(err.Error(), "run '"+set+"' first") {
+			t.Errorf("slot %s: metrics returned %v; want %q", slot, err, set)
+		}
+	}
+}
+
+// TestSlotConnectError checks that a message about a slot without a tailscaled
+// says nothing about slot 0's.
+func TestSlotConnectError(t *testing.T) {
+	restoreAfterSlot(t)
+	_, dialErr := net.Dial("unix", filepath.Join(t.TempDir(), "none"))
+	clientErr := func() error {
+		// As in client/local.
+		return fmt.Errorf("Failed to connect to local Tailscale daemon for /localapi/v0/status; systemd tailscaled.service not running. Error: %w", dialErr)
+	}
+
+	err := clientErr()
+	nameSlotInError(&err)
+	if err.Error() != clientErr().Error() {
+		t.Errorf("for slot 0: %q; want it unchanged", err)
+	}
+
+	nameSlotInOutput(newRootCmd(), 3)
+	for _, err := range []error{clientErr(), fixTailscaledConnectError(clientErr())} {
+		nameSlotInError(&err)
+		if !errors.Is(err, fs.ErrNotExist) || !strings.Contains(err.Error(), "sudo systemctl start tailscaled@3\n") || strings.Contains(err.Error(), "tailscaled.service") {
+			t.Errorf("for slot 3: %q", err)
+		}
+	}
+
+	err = fmt.Errorf("run 'tailscale up': %w", fs.ErrExist)
+	nameSlotInError(&err)
+	if !errors.Is(err, fs.ErrExist) || !strings.Contains(err.Error(), "'tailscale --slot=3 up'") {
+		t.Errorf("another error for slot 3: %q", err)
 	}
 }
