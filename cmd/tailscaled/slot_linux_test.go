@@ -83,7 +83,10 @@ func tailscaled(t *testing.T, flags string) *exec.Cmd {
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	t.Cleanup(cancel)
 	cmd := exec.CommandContext(ctx, exe, "-test.run=^TestHelperTailscaled$")
-	cmd.Env = append(os.Environ(), tailscaledArgsEnv+"="+flags, "TS_DISABLE_FEATURE="+slotDisabledFeatures)
+	cmd.Env = append(os.Environ(), tailscaledArgsEnv+"="+flags)
+	if strings.Contains(flags, "--slot") { // As in the unit file.
+		cmd.Env = append(cmd.Env, "TS_DISABLE_FEATURE="+slotDisabledFeatures)
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 	return cmd
 }
