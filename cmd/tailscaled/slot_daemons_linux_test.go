@@ -19,7 +19,9 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -33,6 +35,7 @@ import (
 	"tailscale.com/tstest/integration"
 	"tailscale.com/tstest/integration/testcontrol"
 	"tailscale.com/types/logger"
+	"tailscale.com/util/must"
 )
 
 // wanAddr is the address of a private host where the control servers of its
@@ -92,6 +95,7 @@ type testDaemon struct {
 	*local.Client
 	name    string
 	logFile string
+	stop    func(syscall.Signal) error // returns how it ended; does nothing the second time
 }
 
 // startDaemon runs tailscaled with the given flags, on the host that on runs a
@@ -120,11 +124,17 @@ func startDaemon(t *testing.T, on func(func()), name, flags, socket string) *tes
 	if err := <-started; err != nil {
 		t.Fatal(err)
 	}
-	d := &testDaemon{&local.Client{Socket: socket, UseSocketOnly: true}, name, log.Name()}
+	var once sync.Once
+	d := &testDaemon{&local.Client{Socket: socket, UseSocketOnly: true}, name, log.Name(), func(sig syscall.Signal) (err error) {
+		once.Do(func() {
+			defer close(stopped)
+			cmd.Process.Signal(sig)
+			err = cmd.Wait()
+		})
+		return err
+	}}
 	t.Cleanup(func() {
-		defer close(stopped)
-		cmd.Process.Signal(syscall.SIGTERM)
-		if err := cmd.Wait(); err != nil {
+		if err := d.stop(syscall.SIGTERM); err != nil {
 			t.Errorf("%s: %v", name, err)
 		}
 		if t.Failed() {
@@ -243,6 +253,15 @@ func TestSlotPolicyFile(t *testing.T) {
 	})
 }
 
+// startSlot runs the tailscaled of slot 0 or 1.
+func startSlot(t *testing.T, s tsaddr.Slot) *testDaemon {
+	t.Helper()
+	if s == 0 {
+		return startDaemon(t, onThisHost, "slot0", "--port=0", "/run/tailscale/tailscaled.sock")
+	}
+	return startDaemon(t, onThisHost, "slot1", "--port=0 --slot=1", "/run/tailscale-1/tailscaled.sock")
+}
+
 // daemonNet is a private host that is in two tailnets, with a peer in each. The
 // peers have the same addresses, and so does this host in both.
 type daemonNet struct {
@@ -288,8 +307,7 @@ func newDaemonNet(t *testing.T) *daemonNet {
 
 	derp := runDERP(t)
 	n.main, n.work = newTestTailnet(t, "main", derp), newTestTailnet(t, "work", derp)
-	n.slot0 = startDaemon(t, onThisHost, "slot0", "--port=0", "/run/tailscale/tailscaled.sock")
-	n.slot1 = startDaemon(t, onThisHost, "slot1", "--port=0 --slot=1", "/run/tailscale-1/tailscaled.sock")
+	n.slot0, n.slot1 = startSlot(t, 0), startSlot(t, 1)
 	n.mainPeer = startDaemon(t, n.mainHost.do, "mainpeer", "--port=0 --statedir=/var/lib/mainpeer --socket=/run/mainpeer.sock", "/run/mainpeer.sock")
 	n.workPeer = startDaemon(t, n.workHost.do, "workpeer", "--port=0 --statedir=/var/lib/workpeer --socket=/run/workpeer.sock", "/run/workpeer.sock")
 	// A test control server gives out addresses in order.
@@ -571,5 +589,144 @@ func TestSlotIgnoresSettings(t *testing.T) {
 	host := tsaddr.Slot(1).ToHost(n.peer4)
 	if got, err := ask(t, nil, "tcp", host, 5*time.Second); got != "work "+n.self4.String() {
 		t.Errorf("to %v: got %q, %v", host, got, err)
+	}
+}
+
+// advertise makes d a subnet router for routes in its tailnet, and has the
+// control server approve them.
+func (d *testDaemon) advertise(t *testing.T, tn *testTailnet, routes []netip.Prefix) {
+	t.Helper()
+	d.edit(t, &ipn.MaskedPrefs{Prefs: ipn.Prefs{AdvertiseRoutes: routes}, AdvertiseRoutesSet: true})
+	tn.control.SetSubnetRoutes(d.self(t).PublicKey, routes)
+}
+
+func (d *testDaemon) edit(t *testing.T, p *ipn.MaskedPrefs) {
+	t.Helper()
+	if _, err := d.EditPrefs(t.Context(), p); err != nil {
+		t.Fatalf("%s: %v", d.name, err)
+	}
+}
+
+func (d *testDaemon) self(t *testing.T) *ipnstate.PeerStatus {
+	t.Helper()
+	st, err := d.StatusWithoutPeers(t.Context())
+	if err != nil {
+		t.Fatalf("%s: %v", d.name, err)
+	}
+	return st.Self
+}
+
+// TestSlotDaemonsSameRoutes checks who gets traffic for a network that both
+// tailnets have a route to: the main tailnet, as long as it has the route.
+func TestSlotDaemonsSameRoutes(t *testing.T) {
+	if !onPrivateHost(t) {
+		return
+	}
+	n := newDaemonNet(t)
+	both, onlyWork := []string{"10.7.0.1", "fd07:7::1"}, []string{"10.8.0.1", "fd07:8::1"}
+	const internet4, internet6 = "203.0.113.5", "2001:db8:5::1"
+	for _, h := range []*otherHost{n.mainHost, n.workHost} {
+		h.do(func() {
+			for _, addr := range slices.Concat(both, onlyWork, []string{internet4, internet6}) {
+				ip(t, "addr add "+addr+" dev lo")
+			}
+		})
+	}
+	n.mainPeer.advertise(t, n.main, prefixes("10.7.0.0/16", "fd07:7::/32", "0.0.0.0/0", "::/0"))
+	// The halves are what a hostile control server could send.
+	n.workPeer.advertise(t, n.work, prefixes("10.0.0.0/8", "10.7.0.0/17", "10.7.128.0/17", "fd07::/16", "fd07:7::/33", "fd07:7:8000::/33"))
+
+	// check waits until traffic goes where it should, and returns how long that
+	// took.
+	check := func(what, wantBoth string) time.Duration {
+		t.Helper()
+		start := time.Now()
+		if err := tstest.WaitFor(20*time.Second, func() error {
+			for _, tt := range []struct {
+				dsts []string
+				want string
+			}{{both, wantBoth}, {onlyWork, "work"}} {
+				for _, dst := range tt.dsts {
+					got := ip(t, "route get "+dst)
+					if want := map[string]string{"main": " dev tailscale0 ", "work": " dev tailscale1 "}[tt.want]; !strings.Contains(got, want) {
+						return fmt.Errorf("the route to %s isn't for the %s tailnet: %s", dst, tt.want, got)
+					}
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("%s: %v\n%s", what, err, hostPolicy(t))
+		}
+		took := time.Since(start)
+		for _, dst := range both {
+			if got, err := ask(t, nil, "tcp", netip.MustParseAddr(dst), 5*time.Second); !strings.HasPrefix(got, wantBoth+" ") {
+				t.Errorf("%s: %s answered %q, %v; want the one in the %s tailnet", what, dst, got, err, wantBoth)
+			}
+		}
+		for _, dst := range onlyWork {
+			if got, err := ask(t, nil, "tcp", netip.MustParseAddr(dst), 5*time.Second); !strings.HasPrefix(got, "work ") {
+				t.Errorf("%s: %s answered %q, %v; want the one in the work tailnet", what, dst, got, err)
+			}
+		}
+		return took
+	}
+	check("both have a route", "main")
+	status := strings.Join(must.Get(n.slot1.StatusWithoutPeers(t.Context())).Health, "\n")
+	if want := "10.7.0.0/17 (the main tailnet has its own route)"; !strings.Contains(status, want) {
+		t.Errorf("slot 1's status shows %q; want %q", status, want)
+	}
+
+	acceptRoutes := func(on bool) {
+		t.Helper()
+		n.slot0.edit(t, &ipn.MaskedPrefs{Prefs: ipn.Prefs{RouteAll: on}, RouteAllSet: true})
+	}
+	for range 3 {
+		acceptRoutes(false)
+		t.Logf("slot 1 had the routes %v after slot 0 gave them up", check("slot 0 doesn't accept routes", "work"))
+		acceptRoutes(true)
+		t.Logf("slot 0 had the routes %v after it accepted them", check("slot 0 accepts routes", "main"))
+	}
+
+	for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGKILL} {
+		n.slot0.stop(sig)
+		t.Logf("slot 1 had the routes %v after slot 0 ended with %v", check("without slot 0", "work"), sig)
+		n.slot0 = startSlot(t, 0)
+		check("slot 0 started last", "main")
+	}
+	n.slot1.stop(syscall.SIGKILL)
+	n.slot1 = startSlot(t, 1)
+	check("slot 1 started last", "main")
+
+	// An exit node of slot 0 gets what no slot has a route for. Without slot 1,
+	// it would get the traffic to the LAN too, unless slot 0's user allows that
+	// to stay there.
+	lan := []string{"10.1.0.2", "fd00:1::2"}
+	for _, lanAccess := range []bool{false, true} {
+		n.slot0.edit(t, &ipn.MaskedPrefs{
+			Prefs:                     ipn.Prefs{ExitNodeID: n.mainPeer.self(t).ID, ExitNodeAllowLANAccess: lanAccess},
+			ExitNodeIDSet:             true,
+			ExitNodeAllowLANAccessSet: true,
+		})
+		what := fmt.Sprintf("slot 0 uses an exit node, with LAN access %v", lanAccess)
+		lanDev := " dev tailscale0 "
+		if lanAccess {
+			lanDev = " dev wan2 "
+		}
+		if err := tstest.WaitFor(20*time.Second, func() error {
+			for _, dst := range lan {
+				if got := ip(t, "route get "+dst); !strings.Contains(got, lanDev) {
+					return fmt.Errorf("route to the LAN: %s; want%s", got, lanDev)
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Errorf("%s: %v\n%s", what, err, hostPolicy(t))
+		}
+		check(what, "main")
+		for _, dst := range []string{internet4, internet6} {
+			if got, err := ask(t, nil, "tcp", netip.MustParseAddr(dst), 5*time.Second); !strings.HasPrefix(got, "main ") {
+				t.Errorf("%s: %s answered %q, %v; want the exit node", what, dst, got, err)
+			}
+		}
 	}
 }

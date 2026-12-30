@@ -154,7 +154,7 @@ func newSlotNet(t *testing.T) *slotNet {
 	})
 
 	dev := tstun.NewSlotDevice(t.Logf, 1, newTestTUN(t, "tailscale1"))
-	n.router = newTestSlotRouterFor(t, dev)
+	n.router = newTestSlotRouterFor(t, 1, dev)
 	n.work.do(func() {
 		n.workTUN = newTestTUN(t, "tailscale0")
 		ip(t, `

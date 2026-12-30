@@ -484,7 +484,7 @@ func (r *slotRouter) setRoutes(conn *rtnl, family uint8) error {
 		return fmt.Errorf("listing %s routes: %w", ipVersion(family), err)
 	}
 	have := map[int]slotRoute{} // by index in objs
-	var host []netip.Prefix
+	var slot0, host []netip.Prefix
 	hostNeeds := hostDNSServers()
 	for i, o := range objs {
 		if binary.NativeEndian.Uint32(o.data[8:])&unix.RTM_F_CLONED != 0 {
@@ -501,6 +501,10 @@ func (r *slotRouter) setRoutes(conn *rtnl, family uint8) error {
 		switch o.num(unix.RTA_TABLE) {
 		case slotTable + uint32(r.slot):
 			have[i] = rt
+		case slot0Table:
+			if rt.typ != unix.RTN_THROW {
+				slot0 = append(slot0, rt.dst)
+			}
 		case unix.RT_TABLE_MAIN, unix.RT_TABLE_DEFAULT:
 			if rt.typ != unix.RTN_THROW {
 				host = append(host, rt.dst)
@@ -518,7 +522,7 @@ func (r *slotRouter) setRoutes(conn *rtnl, family uint8) error {
 			accepted = append(accepted, p)
 		}
 	}
-	routes, throw, hidden := slotTableRoutes(accepted, host, hostNeeds)
+	routes, throw, hidden := slotTableRoutes(accepted, slot0, host, hostNeeds)
 	logEach(r.logf, "not using route", newReasons(hidden, r.hidden[family], netip.Prefix.Compare))
 	r.hidden[family] = hidden
 

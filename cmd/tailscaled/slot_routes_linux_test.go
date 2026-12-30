@@ -58,11 +58,12 @@ func TestWhyRefuseRoute(t *testing.T) {
 
 func TestSlotTableRoutes(t *testing.T) {
 	for _, tt := range []struct {
-		name                               string
-		accepted, host                     []netip.Prefix
-		hostNeeds                          []string
-		wantRoutes, wantThrow              []netip.Prefix
-		wantHiddenByHost, wantHiddenByNeed []netip.Prefix
+		name                                string
+		accepted, slot0, host               []netip.Prefix
+		hostNeeds                           []string
+		wantRoutes, wantThrow               []netip.Prefix
+		wantHiddenBySlot0, wantHiddenByHost []netip.Prefix
+		wantHiddenByNeed                    []netip.Prefix
 	}{
 		{
 			name:       "nothing-in-common",
@@ -98,6 +99,39 @@ func TestSlotTableRoutes(t *testing.T) {
 			wantHiddenByHost: prefixes("10.1.2.0/24"),
 		},
 		{
+			name:              "slot0-has-same-or-wider",
+			accepted:          prefixes("10.7.0.0/16", "172.20.0.0/16", "fd07::/32", "fd08:1::/32"),
+			slot0:             prefixes("10.7.0.0/16", "172.16.0.0/12", "fd07::/32", "fd08::/16"),
+			host:              prefixes("10.7.0.0/16", "fd07::/32"), // which slot 0 comes before
+			wantHiddenBySlot0: prefixes("10.7.0.0/16", "172.20.0.0/16", "fd07::/32", "fd08:1::/32"),
+		},
+		{
+			name:       "slot0-has-narrower",
+			accepted:   prefixes("10.0.0.0/8", "fd07::/16"),
+			slot0:      prefixes("10.7.0.0/16", "10.8.1.1/32", "fd07::/32"),
+			host:       prefixes("10.7.0.0/16", "10.1.0.0/24"),
+			wantRoutes: prefixes("10.0.0.0/8", "fd07::/16"),
+			wantThrow:  prefixes("10.7.0.0/16", "10.8.1.1/32", "fd07::/32", "10.1.0.0/24"),
+		},
+		{
+			name:              "halves-of-slot0s",
+			accepted:          prefixes("10.7.0.0/17", "10.7.128.0/17", "fd07::/33", "fd07:0:8000::/33"),
+			slot0:             prefixes("10.7.0.0/16", "fd07::/32"),
+			wantHiddenBySlot0: prefixes("10.7.0.0/17", "10.7.128.0/17", "fd07::/33", "fd07:0:8000::/33"),
+		},
+		{
+			name:       "slot0-has-exit-node",
+			accepted:   prefixes("10.0.0.0/8", "8.8.8.0/24", "fd07::/16", "2001:db8:1::/48"),
+			slot0:      prefixes("0.0.0.0/0", "0.0.0.0/1", "128.0.0.0/1", "::/0", "::/1", "8000::/1", "2000::/3"),
+			wantRoutes: prefixes("10.0.0.0/8", "8.8.8.0/24", "fd07::/16", "2001:db8:1::/48"),
+		},
+		{
+			name:              "slot0-has-all-private-networks",
+			accepted:          prefixes("10.0.0.0/8", "fd07::/16"),
+			slot0:             prefixes("10.0.0.0/8", "fc00::/7"),
+			wantHiddenBySlot0: prefixes("10.0.0.0/8", "fd07::/16"),
+		},
+		{
 			name:       "vpn-default-route",
 			accepted:   prefixes("10.0.0.0/8", "192.168.0.0/16", "8.8.8.0/24", "2001:db8:1::/48"),
 			host:       prefixes("0.0.0.0/1", "128.0.0.0/1", "8.0.0.0/7", "2000::/3", "::/1", "8000::/1"),
@@ -122,6 +156,9 @@ func TestSlotTableRoutes(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			wantHidden := map[netip.Prefix]string{}
+			for _, p := range tt.wantHiddenBySlot0 {
+				wantHidden[p] = "the main tailnet has its own route"
+			}
 			for _, p := range tt.wantHiddenByHost {
 				wantHidden[p] = "this host has its own route"
 			}
@@ -132,7 +169,7 @@ func TestSlotTableRoutes(t *testing.T) {
 			for _, s := range tt.hostNeeds {
 				hostNeeds = append(hostNeeds, netip.MustParseAddr(s))
 			}
-			routes, throw, hidden := slotTableRoutes(tt.accepted, tt.host, hostNeeds)
+			routes, throw, hidden := slotTableRoutes(tt.accepted, tt.slot0, tt.host, hostNeeds)
 			if !slices.Equal(routes, tt.wantRoutes) || !slices.Equal(throw, tt.wantThrow) || !maps.Equal(hidden, wantHidden) {
 				t.Errorf("got routes %v, throw %v, hidden %v\nwant routes %v, throw %v, hidden %v",
 					routes, throw, hidden, tt.wantRoutes, tt.wantThrow, wantHidden)

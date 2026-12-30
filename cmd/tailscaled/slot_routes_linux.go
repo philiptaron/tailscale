@@ -68,30 +68,37 @@ func whyRefuseRoute(p netip.Prefix) string {
 	return ""
 }
 
-// isSpecific reports whether a route in the host's own routing table is for some
-// network, rather than for a large part of the internet. Some VPN clients
-// replace the default route by a few of the latter.
+// isSpecific reports whether a route that isn't the slot's own is for some
+// network, rather than for a large part of the internet. An exit node has a
+// default route, and some VPN clients replace that by a few of the latter.
 func isSpecific(p netip.Prefix) bool {
+	if slices.ContainsFunc(privateNetworks, func(o netip.Prefix) bool { return contains(o, p) }) {
+		return true
+	}
 	if p.Addr().Is4() {
 		return p.Bits() >= 8
 	}
 	return p.Bits() >= 16
 }
 
-// slotTableRoutes returns what belongs in a slot's routing table for the subnet
-// routes that it accepts.
+// slotTableRoutes returns what belongs in an extra slot's routing table for the
+// subnet routes that it accepts. Those of slot 0, the main tailnet, come before
+// them, and so do networks that the host itself has a route to.
 //
-// Networks that the host has a route to stay local. The same goes for hostNeeds,
-// which are the addresses of the host's gateways and DNS servers. Often the host
-// reaches those with no more than a default route.
+// The same goes for hostNeeds, which are the addresses of the host's gateways and
+// DNS servers. Often the host reaches those with no more than a default route.
 //
-// Those within an accepted route become throw routes, which make the kernel go on
-// to the next table. Accepted routes within such a network, or for the same one,
-// are left out, and returned in hidden with the reason.
-func slotTableRoutes(accepted, host []netip.Prefix, hostNeeds []netip.Addr) (routes, throw []netip.Prefix, hidden map[netip.Prefix]string) {
+// Such other routes within an accepted one become throw routes, which make the
+// kernel go on to the next table. Accepted routes within such another one, or for
+// the same network, are left out, and returned in hidden with the reason.
+func slotTableRoutes(accepted, slot0, host []netip.Prefix, hostNeeds []netip.Addr) (routes, throw []netip.Prefix, hidden map[netip.Prefix]string) {
 	for _, a := range accepted {
+		covers := func(o netip.Prefix) bool { return isSpecific(o) && contains(o, a) }
 		switch {
-		case slices.ContainsFunc(host, func(h netip.Prefix) bool { return isSpecific(h) && contains(h, a) }):
+		// The kernel looks at slot 0's routes first.
+		case slices.ContainsFunc(slot0, covers):
+			mak.Set(&hidden, a, "the main tailnet has its own route")
+		case slices.ContainsFunc(host, covers):
 			mak.Set(&hidden, a, "this host has its own route")
 		case a.IsSingleIP() && slices.Contains(hostNeeds, a.Addr()):
 			mak.Set(&hidden, a, "it is this host's gateway or DNS server")
@@ -99,9 +106,9 @@ func slotTableRoutes(accepted, host []netip.Prefix, hostNeeds []netip.Addr) (rou
 			routes = append(routes, a)
 		}
 	}
-	for _, h := range host {
-		if slices.ContainsFunc(routes, func(a netip.Prefix) bool { return contains(a, h) }) && !slices.Contains(throw, h) {
-			throw = append(throw, h)
+	for _, o := range slices.Concat(slot0, host) {
+		if slices.ContainsFunc(routes, func(a netip.Prefix) bool { return contains(a, o) }) && !slices.Contains(throw, o) {
+			throw = append(throw, o)
 		}
 	}
 	for _, ip := range hostNeeds {

@@ -36,6 +36,10 @@ const (
 	slotTable      = 4000
 )
 
+// slot0Table is the routing table of the main tailnet. The router package has it
+// as tailscaleRouteTable.
+const slot0Table = 52
+
 // fwmarkMask is the part of a packet's mark that is Tailscale's.
 const fwmarkMask = 0xff0000
 
