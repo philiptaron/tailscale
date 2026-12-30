@@ -6,12 +6,14 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"os"
@@ -55,6 +57,8 @@ func newTestTailnet(t *testing.T, name string, derp *tailcfg.DERPMap) *testTailn
 		MagicDNSDomain:  name + ".test",
 		ExplicitBaseURL: "http://" + ln.Addr().String(),
 		AllOnline:       true,
+		// This gives a peer more rights on this host.
+		AllNodesSameUser: true,
 	}
 	srv := httptest.NewUnstartedServer(control)
 	srv.Listener.Close()
@@ -364,6 +368,46 @@ func TestSlotDaemons(t *testing.T) {
 			}
 			if got, err := ask(t, n.mainHost, network, tt.self, 5*time.Second); err != nil {
 				t.Errorf("%s from the main tailnet: %q, %v", network, got, err)
+			}
+		}
+	}
+
+	// This host's DNS server answers the main tailnet's peers, but not others.
+	for _, tt := range []struct {
+		peer    *testDaemon
+		host    *otherHost
+		refused bool
+	}{{n.mainPeer, n.mainHost, false}, {n.workPeer, n.workHost, true}} {
+		st, err := tt.peer.Status(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, self := range st.Peer {
+			for _, url := range self.PeerAPIURL {
+				req, err := http.NewRequest("GET", url+"/dns-query?q=example.com.", nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var c net.Conn
+				tt.host.do(func() { c, err = net.DialTimeout("tcp", req.URL.Host, 5*time.Second) })
+				if err != nil {
+					t.Errorf("%s can't ask %s: %v", tt.peer.name, url, err)
+					continue
+				}
+				defer c.Close()
+				c.SetDeadline(time.Now().Add(10 * time.Second))
+				req.Write(c)
+				res, err := http.ReadResponse(bufio.NewReader(c), req)
+				if err != nil {
+					t.Errorf("%s asks %s: %v", tt.peer.name, url, err)
+					continue
+				}
+				if got := res.StatusCode == http.StatusForbidden; got != tt.refused {
+					t.Errorf("%s asks %s: the status is %s; want refused: %v", tt.peer.name, url, res.Status, tt.refused)
+				}
+			}
+			if len(self.PeerAPIURL) == 0 {
+				t.Errorf("%s doesn't know how to ask %s", tt.peer.name, self.HostName)
 			}
 		}
 	}
