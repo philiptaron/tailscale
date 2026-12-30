@@ -8,6 +8,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/mdlayher/netlink"
 	"golang.org/x/sys/unix"
@@ -35,11 +36,49 @@ const (
 	slotTable      = 4000
 )
 
+// fwmarkMask is the part of a packet's mark that is Tailscale's.
+const fwmarkMask = 0xff0000
+
+type policyRule struct {
+	priority uint32
+	action   uint8
+	attrs    func(*netlink.AttributeEncoder)
+}
+
+// slotRules returns the policy rules of a slot. Each rule needs the ones before
+// it: the guard does nothing without its target, and without the guard, the
+// lookup would carry the main tailnet's forwarded traffic.
+func slotRules(s tsaddr.Slot) []policyRule {
+	n := uint32(s)
+	return []policyRule{
+		{slotTargetRule + n, unix.FR_ACT_NOP, func(*netlink.AttributeEncoder) {}},
+		{slotGuardRule + n, unix.FR_ACT_GOTO, func(ae *netlink.AttributeEncoder) {
+			ae.String(unix.FRA_IIFNAME, tsaddr.Slot(0).InterfaceName())
+			ae.Uint32(unix.FRA_GOTO, slotTargetRule+n)
+		}},
+		{slotLookupRule + n, unix.FR_ACT_TO_TBL, func(ae *netlink.AttributeEncoder) {
+			ae.Uint32(unix.FRA_FWMARK, 0)
+			ae.Uint32(unix.FRA_FWMASK, fwmarkMask)
+			ae.Uint32(unix.FRA_TABLE, slotTable+n)
+		}},
+	}
+}
+
+func (c *rtnl) deleteRule(family uint8, r policyRule) error {
+	err := c.deleteAll(unix.RTM_GETRULE, unix.RTM_DELRULE, family, func(o rtnlObject) bool {
+		return o.num(unix.FRA_PRIORITY) == r.priority && o.num(unix.FRA_PROTOCOL) == unix.RTPROT_KERNEL
+	})
+	if err != nil {
+		return fmt.Errorf("deleting %s policy rule %d: %w", ipVersion(family), r.priority, err)
+	}
+	return nil
+}
+
 // removeSlotPolicy removes the policy rules and routes of an extra slot, which
 // outlive a tailscaled that was killed. It leaves alone everything else on the
 // host, and in particular what slot 0 installed.
 func removeSlotPolicy(s tsaddr.Slot) error {
-	conn, err := netlink.Dial(unix.NETLINK_ROUTE, nil)
+	conn, err := dialRTNL()
 	if err != nil {
 		return err
 	}
@@ -47,86 +86,17 @@ func removeSlotPolicy(s tsaddr.Slot) error {
 
 	var errs []error
 	for _, family := range []uint8{unix.AF_INET, unix.AF_INET6} {
-		// The lookup goes first. Without the guard, it would carry the
-		// main tailnet's forwarded traffic.
-		for _, rule := range []uint32{slotLookupRule, slotGuardRule, slotTargetRule} {
-			err := deleteAll(conn, unix.RTM_GETRULE, unix.RTM_DELRULE, family, func(attrs map[uint16]uint32) bool {
-				return attrs[unix.FRA_PRIORITY] == rule+uint32(s) && attrs[unix.FRA_PROTOCOL] == unix.RTPROT_KERNEL
-			})
-			if err != nil {
-				errs = append(errs, fmt.Errorf("deleting policy rule %d: %w", rule+uint32(s), err))
+		for _, rule := range slices.Backward(slotRules(s)) {
+			if err := conn.deleteRule(family, rule); err != nil {
+				errs = append(errs, err)
 			}
 		}
-		err := deleteAll(conn, unix.RTM_GETROUTE, unix.RTM_DELROUTE, family, func(attrs map[uint16]uint32) bool {
-			return attrs[unix.RTA_TABLE] == slotTable+uint32(s)
+		err := conn.deleteAll(unix.RTM_GETROUTE, unix.RTM_DELROUTE, family, func(o rtnlObject) bool {
+			return o.num(unix.RTA_TABLE) == slotTable+uint32(s)
 		})
 		if err != nil {
-			errs = append(errs, fmt.Errorf("deleting routes in table %d: %w", slotTable+uint32(s), err))
+			errs = append(errs, fmt.Errorf("deleting %s routes in table %d: %w", ipVersion(family), slotTable+uint32(s), err))
 		}
 	}
 	return errors.Join(errs...)
-}
-
-// deleteAll deletes the rules or routes of one IP version that match. The match
-// function gets those attributes that are 8-bit or 32-bit numbers.
-//
-// It sends back each one as the kernel described it, as "ip rule flush" does, so
-// that the kernel can't mistake it for another. It finishes when the kernel
-// lists no more matches.
-func deleteAll(conn *netlink.Conn, get, del netlink.HeaderType, family uint8, match func(attrs map[uint16]uint32) bool) error {
-	// Rules and routes both start with a header of this size, and with the
-	// address family.
-	header := make([]byte, unix.SizeofRtMsg)
-	header[0] = family
-	for range 5 {
-		msgs, err := conn.Execute(netlink.Message{
-			Header: netlink.Header{Type: get, Flags: netlink.Request | netlink.Dump},
-			Data:   header,
-		})
-		if errors.Is(err, unix.EAFNOSUPPORT) {
-			return nil // The host has IPv6 turned off.
-		}
-		if err != nil {
-			return err
-		}
-		found := false
-		for _, m := range msgs {
-			// Without IPv6, the kernel lists the routes of all other
-			// families instead.
-			if len(m.Data) < len(header) || m.Data[0] != family {
-				continue
-			}
-			ad, err := netlink.NewAttributeDecoder(m.Data[len(header):])
-			if err != nil {
-				return err
-			}
-			attrs := map[uint16]uint32{}
-			for ad.Next() {
-				switch len(ad.Bytes()) {
-				case 1:
-					attrs[ad.Type()] = uint32(ad.Uint8())
-				case 4:
-					attrs[ad.Type()] = ad.Uint32()
-				}
-			}
-			if err := ad.Err(); err != nil {
-				return err
-			}
-			if !match(attrs) {
-				continue
-			}
-			found = true
-			_, err = conn.Execute(netlink.Message{
-				Header: netlink.Header{Type: del, Flags: netlink.Request | netlink.Acknowledge},
-				Data:   m.Data,
-			})
-			if err != nil && !errors.Is(err, unix.ENOENT) && !errors.Is(err, unix.ESRCH) {
-				return err
-			}
-		}
-		if !found {
-			return nil
-		}
-	}
-	return errors.New("they keep coming back")
 }
