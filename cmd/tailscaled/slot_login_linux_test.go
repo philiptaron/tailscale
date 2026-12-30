@@ -305,17 +305,7 @@ func (d *testDaemon) savedLogin(t *testing.T) string {
 // TestSlotLogin runs "tailscale login" with real daemons. Above all, it must never
 // make slot 0 leave its tailnet.
 func TestSlotLogin(t *testing.T) {
-	// With the package of the tailscale command in it, this program would have
-	// features that tailscaled doesn't have.
-	const env = "TS_TEST_TAILSCALE"
-	tailscale := os.Getenv(env)
-	if tailscale == "" {
-		tailscale = filepath.Join(t.TempDir(), "tailscale")
-		if out, err := exec.Command("go", "build", "-o", tailscale, "tailscale.com/cmd/tailscale").CombinedOutput(); err != nil {
-			t.Fatalf("go build: %v\n%s", err, out)
-		}
-		t.Setenv(env, tailscale)
-	}
+	tailscale := buildTailscale(t)
 	if !onPrivateHost(t) {
 		return
 	}
