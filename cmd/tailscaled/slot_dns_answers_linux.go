@@ -1,0 +1,227 @@
+// Copyright (c) Tailscale Inc & contributors
+// SPDX-License-Identifier: BSD-3-Clause
+
+//go:build !android && !ts_omit_netstack && !ts_omit_osrouter
+
+package main
+
+import (
+	"context"
+	"fmt"
+	"net/netip"
+	"slices"
+	"strings"
+
+	"golang.org/x/net/dns/dnsmessage"
+	"tailscale.com/net/dns/resolver"
+	"tailscale.com/util/dnsname"
+)
+
+// answerQuery answers a DNS query from this host. In answers that are from the
+// tailnet, it translates the addresses of devices to those that the host sees.
+//
+// It refuses to look up names that aren't the tailnet's.
+func (d *slotDNS) answerQuery(ctx context.Context, r *resolver.Resolver, q []byte, family string, from netip.AddrPort) (*resolver.Response, error) {
+	var p dnsmessage.Parser
+	if _, err := p.Start(q); err != nil {
+		return r.Query(ctx, q, family, from)
+	}
+	question, err := p.Question()
+	if err != nil {
+		return r.Query(ctx, q, family, from)
+	}
+	if question.Type == dnsmessage.TypePTR {
+		if res := d.answerReverse(r, q, question.Name, family); res != nil {
+			return &resolver.Response{Bs: res}, nil
+		}
+	}
+
+	res, ours, err := r.QueryLocal(q, family)
+	if !ours && err == nil {
+		ours = d.hasName(question.Name)
+		if !ours {
+			bs, err := replyTo(q, func(m *dnsmessage.Message) { m.RCode = dnsmessage.RCodeRefused })
+			return &resolver.Response{Bs: bs}, err
+		}
+		res, err = r.Query(ctx, q, family, from)
+	}
+	if err != nil {
+		return nil, err
+	}
+	bs, err := d.toHost(q, res.Bs, family)
+	if err != nil {
+		return nil, fmt.Errorf("translating the answer for %v: %w", question.Name, err)
+	}
+	return &resolver.Response{Bs: bs}, nil
+}
+
+// hasName reports whether lookups of name go to the tailnet.
+func (d *slotDNS) hasName(name dnsmessage.Name) bool {
+	fqdn, err := dnsname.ToFQDN(name.String())
+	if err != nil {
+		return false
+	}
+	fqdn = lowerCase(fqdn)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return slices.ContainsFunc(d.accepted, func(d dnsname.FQDN) bool { return d.Contains(fqdn) })
+}
+
+// toHost returns an answer to q, from the tailnet, with the addresses that the
+// host sees.
+func (d *slotDNS) toHost(q, answer []byte, family string) ([]byte, error) {
+	useTCP := func(m *dnsmessage.Message) { m.Truncated = true }
+	if h, err := new(dnsmessage.Parser).Start(answer); err != nil {
+		return nil, err
+	} else if h.Truncated {
+		// The client asks again with TCP, whatever is in here. And it may end
+		// in the middle of a record.
+		return replyTo(q, useTCP)
+	}
+	var m dnsmessage.Message
+	if err := m.Unpack(answer); err != nil {
+		return nil, err
+	}
+	changed := false
+	change := func(old netip.Addr) netip.Addr {
+		ip := d.slot.ToHost(old)
+		changed = changed || ip != old
+		return ip
+	}
+	for _, r := range slices.Concat(m.Answers, m.Authorities, m.Additionals) {
+		switch b := r.Body.(type) {
+		case *dnsmessage.AResource:
+			b.A = change(netip.AddrFrom4(b.A)).As4()
+		case *dnsmessage.AAAAResource:
+			b.AAAA = change(netip.AddrFrom16(b.AAAA)).As16()
+		case *dnsmessage.SVCBResource:
+			changeHints(b, change)
+		case *dnsmessage.HTTPSResource:
+			changeHints(&b.SVCBResource, change)
+		}
+	}
+	if !changed {
+		return answer, nil
+	}
+	m.AuthenticData = false
+	bs, err := m.Pack()
+	if err == nil && family == "udp" && len(bs) > max(len(answer), 512) {
+		// Pack doesn't compress some names that the server did, so the client
+		// may not have room for this.
+		return replyTo(q, useTCP)
+	}
+	return bs, err
+}
+
+// changeHints changes the addresses in a record for a service.
+func changeHints(r *dnsmessage.SVCBResource, change func(netip.Addr) netip.Addr) {
+	for _, p := range r.Params {
+		size := 0
+		switch p.Key {
+		case dnsmessage.SVCParamIPv4Hint:
+			size = 4
+		case dnsmessage.SVCParamIPv6Hint:
+			size = 16
+		default:
+			continue
+		}
+		for b := range slices.Chunk(p.Value, size) {
+			if ip, ok := netip.AddrFromSlice(b); ok {
+				copy(b, change(ip).AsSlice())
+			}
+		}
+	}
+}
+
+// replyTo returns a reply to q without any records. The function edit can change
+// it.
+func replyTo(q []byte, edit func(*dnsmessage.Message)) ([]byte, error) {
+	var m dnsmessage.Message
+	if err := m.Unpack(q); err != nil {
+		return nil, err
+	}
+	m.Response, m.RecursionAvailable = true, true
+	m.AuthenticData = false
+	m.Answers, m.Authorities = nil, nil
+	// Without this one, the client would think that the server is an old one.
+	m.Additionals = slices.DeleteFunc(m.Additionals, func(r dnsmessage.Resource) bool { return r.Header.Type != dnsmessage.TypeOPT })
+	for _, r := range m.Additionals {
+		*r.Body.(*dnsmessage.OPTResource) = dnsmessage.OPTResource{}
+	}
+	edit(&m)
+	return m.Pack()
+}
+
+// answerReverse answers a query for the name of an address that stands for one in
+// the tailnet. It returns nil if name isn't for one or the tailnet doesn't have it.
+func (d *slotDNS) answerReverse(r *resolver.Resolver, q []byte, name dnsmessage.Name, family string) []byte {
+	host, ok := parseReverseName(name.String())
+	if !ok {
+		return nil
+	}
+	ip := d.slot.FromHost(host)
+	if ip == host {
+		return nil
+	}
+	var m dnsmessage.Message
+	if err := m.Unpack(q); err != nil {
+		return nil
+	}
+	m.Questions[0].Name = dnsmessage.MustNewName(reverseName(ip))
+	inTailnet, err := m.Pack()
+	if err != nil {
+		return nil
+	}
+	res, ok, err := r.QueryLocal(inTailnet, family)
+	if err != nil || !ok || m.Unpack(res.Bs) != nil || len(m.Answers) == 0 {
+		return nil
+	}
+	m.Questions[0].Name = name
+	for i := range m.Answers {
+		m.Answers[i].Header.Name = name
+	}
+	bs, err := m.Pack()
+	if err != nil {
+		return nil
+	}
+	return bs
+}
+
+// reverseName returns the domain name for looking up the name of ip.
+func reverseName(ip netip.Addr) string {
+	var b strings.Builder
+	for _, n := range slices.Backward(ip.AsSlice()) {
+		if ip.Is4() {
+			fmt.Fprintf(&b, "%d.", n)
+		} else {
+			fmt.Fprintf(&b, "%x.%x.", n&0xf, n>>4)
+		}
+	}
+	if ip.Is4() {
+		return b.String() + "in-addr.arpa."
+	}
+	return b.String() + "ip6.arpa."
+}
+
+// parseReverseName returns the address that [reverseName] returns name for.
+func parseReverseName(name string) (_ netip.Addr, ok bool) {
+	name = strings.ToLower(name)
+	s, is4 := strings.CutSuffix(name, ".in-addr.arpa.")
+	if !is4 {
+		if s, ok = strings.CutSuffix(name, ".ip6.arpa."); !ok {
+			return netip.Addr{}, false
+		}
+	}
+	parts := strings.Split(s, ".")
+	slices.Reverse(parts)
+	sep := "."
+	if !is4 {
+		var groups []string
+		for digits := range slices.Chunk(parts, 4) {
+			groups = append(groups, strings.Join(digits, ""))
+		}
+		parts, sep = groups, ":"
+	}
+	ip, err := netip.ParseAddr(strings.Join(parts, sep))
+	return ip, err == nil && reverseName(ip) == name
+}

@@ -9,6 +9,9 @@ import (
 	"tailscale.com/net/tsaddr"
 )
 
+// stubResolver is where systemd-resolved answers this host's programs.
+var stubResolver = netip.AddrFrom4([4]byte{127, 0, 0, 53})
+
 // isPublic reports whether ip is an address on the internet.
 func isPublic(ip netip.Addr) bool {
 	ip = ip.Unmap()

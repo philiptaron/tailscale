@@ -69,8 +69,9 @@ func useNetstackForTailnet(ns *netstack.Impl, dialer *tsdial.Dialer, sys *tsd.Sy
 	}
 	dialer.UseNetstackForIP = func(ip netip.Addr) bool {
 		// All that isn't on the internet goes to the tailnet, whether that
-		// has a route for it or not.
-		return !isPublic(ip) || routes != nil && routes.hasRoute(ip)
+		// has a route for it or not. The exception is for DNS queries that
+		// aren't for the tailnet.
+		return !isPublic(ip) && ip != stubResolver || routes != nil && routes.hasRoute(ip)
 	}
 }
 
