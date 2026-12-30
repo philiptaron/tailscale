@@ -157,9 +157,9 @@ func (r *slotRouter) Set(cfg *router.Config) error {
 	if r.closed {
 		return errors.New("the router is closed")
 	}
-	logEach(r.logf, "accepted route", newIn(accepted, r.accepted))
-	logEach(r.logf, "no longer has route", newIn(r.accepted, accepted))
-	logEach(r.logf, "refused route", newReasons(refused, r.refused, netip.Prefix.Compare))
+	logList(r.logf, "accepted routes", newIn(accepted, r.accepted))
+	logList(r.logf, "no longer has routes", newIn(r.accepted, accepted))
+	logList(r.logf, "refused routes", newReasons(refused, r.refused, netip.Prefix.Compare))
 	r.ip4, r.ip6 = ip4, ip6
 	r.accepted, r.refused = accepted, refused
 	r.dev.SetAddrs(ip4, ip6)
@@ -185,23 +185,32 @@ func newIn[T comparable](list, old []T) (ret []string) {
 func newReasons[K comparable](why, old map[K]string, compare func(a, b K) int) (ret []string) {
 	for _, k := range slices.SortedFunc(maps.Keys(why), compare) {
 		if old[k] != why[k] {
-			ret = append(ret, fmt.Sprintf("%v: %s", k, why[k]))
+			ret = append(ret, fmt.Sprintf("%v (%s)", k, why[k]))
 		}
 	}
 	return ret
 }
 
-// maxListed is how many settings of the same kind the log and "tailscale status"
-// list. A tailnet can have thousands of routes.
-const maxListed = 20
+// These are how many settings of the same kind "tailscale status" and the log
+// list. A tailnet can have thousands of routes, and send others all the time.
+const (
+	maxInStatus = 20
+	maxInLog    = 1000
+)
 
-// logEach logs a line for each value, unless there are too many.
-func logEach(logf logger.Logf, what string, values []string) {
-	for _, v := range values[:min(len(values), maxListed)] {
-		logf("%s %s", what, v)
+// listed joins the values, up to the given number of them.
+func listed(values []string, most int) string {
+	if n := len(values) - most; n > 0 {
+		return fmt.Sprintf("%s, and %d more", strings.Join(values[:most], ", "), n)
 	}
-	if n := len(values) - maxListed; n > 0 {
-		logf("%s: and %d more", what, n)
+	return strings.Join(values, ", ")
+}
+
+// logList logs the values, if there are any, in one line. What they are is part
+// of the format, because tailscaled drops lines when many have the same one.
+func logList(logf logger.Logf, what string, values []string) {
+	if len(values) > 0 {
+		logf(what+": %s", listed(values, maxInLog))
 	}
 }
 
@@ -371,14 +380,7 @@ func reportUnused[K comparable](h *health.Tracker, w *health.Warnable, why map[K
 		h.SetHealthy(w)
 		return
 	}
-	var list []string
-	for _, k := range slices.SortedFunc(maps.Keys(why), compare) {
-		list = append(list, fmt.Sprintf("%v (%s)", k, why[k]))
-	}
-	if n := len(list) - maxListed; n > 0 {
-		list = append(list[:maxListed], fmt.Sprintf("and %d more", n))
-	}
-	h.SetUnhealthy(w, health.Args{unusedArg: strings.Join(list, ", ")})
+	h.SetUnhealthy(w, health.Args{unusedArg: listed(newReasons(why, nil, compare), maxInStatus)})
 }
 
 func (r *slotRouter) reconcileFamily(conn *rtnl, family uint8) error {
@@ -536,7 +538,7 @@ func (r *slotRouter) setRoutes(conn *rtnl, family uint8) error {
 		}
 	}
 	routes, throw, hidden := slotTableRoutes(accepted, slot0, host, hostNeeds)
-	logEach(r.logf, "not using route", newReasons(hidden, r.hidden[family], netip.Prefix.Compare))
+	logList(r.logf, "not using routes", newReasons(hidden, r.hidden[family], netip.Prefix.Compare))
 	r.hidden[family] = hidden
 
 	missing := map[slotRoute]bool{{own, unix.RTN_UNICAST}: true}
