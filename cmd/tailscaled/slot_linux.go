@@ -13,6 +13,7 @@ import (
 	"os"
 	"strings"
 
+	"tailscale.com/feature"
 	"tailscale.com/health"
 	"tailscale.com/net/dns"
 	"tailscale.com/net/netmon"
@@ -78,6 +79,9 @@ func useSlot(s tsaddr.Slot) error {
 	})
 	if args.cleanUp {
 		return nil
+	}
+	if err := checkSlotFeatures(feature.Registered()); err != nil {
+		return err
 	}
 
 	// logpolicy keeps the ID under which tailscaled logs in systemd's state
