@@ -6,6 +6,9 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"io"
+	"log"
+	"net"
 	"runtime"
 	"slices"
 	"strings"
@@ -14,6 +17,8 @@ import (
 	"tailscale.com/net/tsaddr"
 	"tailscale.com/paths"
 )
+
+var slotSocket = paths.SlotSocket // except in tests
 
 // applySlot handles --slot, which picks the tailnet that a command is about on
 // a Linux host that has joined several. It returns args without --slot, and
@@ -33,8 +38,9 @@ func applySlot(root *ffcli.Command, args []string) ([]string, error) {
 		return nil, err
 	}
 	if slot > 0 {
-		localClient.Socket = paths.SlotSocket(int(slot))
+		localClient.Socket = slotSocket(int(slot))
 		localClient.UseSocketOnly = true
+		nameSlotInOutput(root, slot)
 	}
 	return args, nil
 }
@@ -132,3 +138,98 @@ func takesValue(cmd *ffcli.Command, name string) bool {
 	b, ok := f.Value.(interface{ IsBoolFlag() bool })
 	return !ok || !b.IsBoolFlag()
 }
+
+// slotNamer makes messages name an extra slot. Many of them suggest a command,
+// and without --slot that command would change the main tailnet.
+type slotNamer struct {
+	slot     tsaddr.Slot
+	commands []string // that --slot matters to
+}
+
+// outputSlot is set if the command that is running is about an extra slot.
+var outputSlot *slotNamer
+
+// nameSlotInOutput makes all output name the slot, except what commands write to
+// [os.Stdout] themselves, which is mostly data. For errors, RunWithContext calls
+// nameSlotInError.
+func nameSlotInOutput(root *ffcli.Command, slot tsaddr.Slot) {
+	n := &slotNamer{slot: slot}
+	for _, c := range root.Subcommands {
+		switch c.Name {
+		case "update", "version", "licenses", "completion":
+		default:
+			n.commands = append(n.commands, c.Name)
+		}
+	}
+	outputSlot = n
+	Stdout = slotWriter{n, Stdout}
+	Stderr = slotWriter{n, Stderr}
+	log.SetOutput(slotWriter{n, log.Writer()})
+}
+
+// name adds --slot to the tailscale commands in s, except to those that have one.
+func (n *slotNamer) name(s string) string {
+	const prog = "tailscale "
+	var out strings.Builder
+	for {
+		i := strings.Index(s, prog)
+		if i < 0 {
+			out.WriteString(s)
+			return out.String()
+		}
+		wordStart := i == 0 || !isAlphanumeric(s[i-1])
+		out.WriteString(s[:i+len(prog)])
+		s = s[i+len(prog):]
+
+		cmdLine := s
+		if i := strings.IndexAny(s, "\n'`\""); i >= 0 {
+			cmdLine = s[:i]
+		}
+		cmd := cmdLine
+		if i := strings.IndexFunc(cmdLine, func(r rune) bool { return r != '-' && (r < 'a' || r > 'z') }); i >= 0 {
+			cmd = cmdLine[:i]
+		}
+		if wordStart && slices.Contains(n.commands, cmd) && !strings.Contains(cmdLine, "--slot") {
+			fmt.Fprintf(&out, "--slot=%d ", n.slot)
+		}
+	}
+}
+
+func isAlphanumeric(b byte) bool {
+	return '0' <= b && b <= '9' || 'a' <= b && b <= 'z' || 'A' <= b && b <= 'Z'
+}
+
+type slotWriter struct {
+	n *slotNamer
+	w io.Writer
+}
+
+func (w slotWriter) Write(p []byte) (int, error) {
+	if _, err := io.WriteString(w.w, w.n.name(string(p))); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+// nameSlotInError makes *err name the slot that the command was about.
+func nameSlotInError(err *error) {
+	n := outputSlot
+	if *err == nil || n == nil {
+		return
+	}
+	if oe, ok := errors.AsType[*net.OpError](*err); ok && oe.Op == "dial" && oe.Net == "unix" {
+		// The usual hint is about tailscaled.service, which runs slot 0.
+		*err = fmt.Errorf("can't reach the tailscaled of slot %d; if it isn't running, try: sudo systemctl start tailscaled@%d\n%w", n.slot, n.slot, oe)
+		return
+	}
+	*err = slotError{*err, n.name((*err).Error())}
+}
+
+// slotError is an error with another message.
+type slotError struct {
+	error
+	msg string
+}
+
+func (e slotError) Error() string { return e.msg }
+func (e slotError) Unwrap() error { return e.error }

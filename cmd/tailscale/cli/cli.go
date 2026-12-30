@@ -122,6 +122,7 @@ func RunWithContext(ctx context.Context, args []string) (err error) {
 	})
 
 	rootCmd := newRootCmd()
+	defer nameSlotInError(&err)
 	if args, err = applySlot(rootCmd, args); err != nil {
 		return err
 	}
@@ -604,7 +605,7 @@ func lastSeenFmt(t time.Time) string {
 var hookFixTailscaledConnectError feature.Hook[func(error) error] // for cliconndiag
 
 func fixTailscaledConnectError(origErr error) error {
-	if f, ok := hookFixTailscaledConnectError.GetOk(); ok {
+	if f, ok := hookFixTailscaledConnectError.GetOk(); ok && outputSlot == nil { // it looks for slot 0's tailscaled
 		return f(origErr)
 	}
 	return origErr
