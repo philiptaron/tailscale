@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
 	"tailscale.com/net/dns/resolvconffile"
@@ -36,28 +37,59 @@ func (d *slotDNS) answerQuery(ctx context.Context, r *resolver.Resolver, q []byt
 	}
 	if question.Type == dnsmessage.TypePTR {
 		if res := d.answerReverse(r, q, question.Name, family); res != nil {
-			return &resolver.Response{Bs: res}, nil
+			bs, err := withEDNS(q, res)
+			return &resolver.Response{Bs: bs}, err
 		}
 	}
 
-	res, ours, err := r.QueryLocal(q, family)
-	if !ours && err == nil {
-		ours = d.hasName(question.Name)
-		if !ours && !hostHasStubResolver() {
+	res, local, err := r.QueryLocal(q, family)
+	if !local && err == nil {
+		if !d.hasName(question.Name) {
+			if hostHasStubResolver() {
+				return r.Query(ctx, q, family, from)
+			}
 			// The resolver would ask the host's DNS servers through the tailnet.
 			bs, err := replyTo(q, func(m *dnsmessage.Message) { m.RCode = dnsmessage.RCodeRefused })
 			return &resolver.Response{Bs: bs}, err
 		}
-		res, err = r.Query(ctx, q, family, from)
+		ctx, cancel := context.WithTimeout(ctx, dnsServerTimeout)
+		defer cancel()
+		// After a timeout, the resolver still uses the query for a while, and the
+		// caller doesn't wait for that.
+		res, err = r.Query(ctx, slices.Clone(q), family, from)
 	}
-	if !ours || err != nil {
-		return res, err
+	var bs []byte
+	if err == nil {
+		bs, err = d.toHost(question.Name, q, res.Bs, family)
 	}
-	bs, err := d.toHost(question.Name, q, res.Bs, family)
+	if err == nil && local {
+		bs, err = withEDNS(q, bs)
+	}
 	if err != nil {
-		return nil, fmt.Errorf("translating the answer for %v: %w", question.Name, err)
+		d.logf("DNS query for %q: %v", question.Name.String(), err)
+		bs, err = replyTo(q, setNoAnswer)
 	}
-	return &resolver.Response{Bs: bs}, nil
+	return &resolver.Response{Bs: bs}, err
+}
+
+// dnsServerTimeout is how long the tailnet's DNS servers have for an answer.
+// systemd-resolved asks tailscaled again after 5 seconds without one, and goes on
+// like that for two minutes.
+const dnsServerTimeout = 4 * time.Second
+
+// setNoAnswer makes m the reply to a query to which the tailnet's DNS servers
+// don't have a proper answer.
+//
+// It says why, in an Extended DNS Error (RFC 8914). Without one, systemd-resolved
+// asks twice more, in case it was the query's format that failed. Before version
+// 257, it always does.
+func setNoAnswer(m *dnsmessage.Message) {
+	m.RCode = dnsmessage.RCodeServerFailure
+	for _, r := range m.Additionals { // if the client knows EDNS
+		const extendedError, networkError = 15, 23
+		data := append([]byte{0, networkError}, "no answer from the tailnet's DNS servers"...)
+		r.Body.(*dnsmessage.OPTResource).Options = []dnsmessage.Option{{Code: extendedError, Data: data}}
+	}
 }
 
 // hostHasStubResolver reports whether systemd-resolved is the host's DNS server.
@@ -205,6 +237,19 @@ func replyTo(q []byte, edit func(*dnsmessage.Message)) ([]byte, error) {
 	}
 	edit(&m)
 	return m.Pack()
+}
+
+// withEDNS returns an answer that tailscaled itself has for q with an EDNS record,
+// if q has one. After one without it, systemd-resolved would stop using EDNS with
+// the slot, and start all lookups again that wait for an answer.
+func withEDNS(q, answer []byte) ([]byte, error) {
+	var a dnsmessage.Message
+	if err := a.Unpack(answer); err != nil {
+		return nil, err
+	}
+	return replyTo(q, func(m *dnsmessage.Message) {
+		m.Header, m.Answers, m.Authorities = a.Header, a.Answers, a.Authorities
+	})
 }
 
 // answerReverse answers a query for the name of an address that stands for one in
