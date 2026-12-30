@@ -6,6 +6,7 @@
 package main
 
 import (
+	"os/exec"
 	"slices"
 	"strings"
 	"testing"
@@ -18,6 +19,22 @@ import (
 // slotDisabledFeatures is what tailscaled needs in TS_DISABLE_FEATURE to run an
 // extra slot.
 const slotDisabledFeatures = "c2n,captiveportal,clientupdate,conn25,portlist,remoteconfig"
+
+// cliFeatures are those of slotFeatures that only the tailscale command has. A
+// tailscaled built with ts_include_cli has them, too.
+var cliFeatures = []string{"awsparamstore", "identityfederation", "oauthkey"}
+
+// TestSlotFeaturesWithCLI runs the other tests in this file on a tailscaled that
+// is also the tailscale command, which is how nixpkgs and others build it.
+func TestSlotFeaturesWithCLI(t *testing.T) {
+	if beCLI != nil {
+		t.Skip("this is such a build")
+	}
+	out, err := exec.Command("go", "test", "-tags=ts_include_cli", "-v", "-run=^TestSlotFeatures(Reviewed)?$", ".").CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "--- PASS: TestSlotFeaturesReviewed") {
+		t.Errorf("go test: %v\n%s", err, out)
+	}
+}
 
 func TestSlotFeatures(t *testing.T) {
 	if !onPrivateHost(t) {
@@ -55,8 +72,9 @@ func TestSlotFeaturesReviewed(t *testing.T) {
 		}
 	}
 	for _, name := range slotFeatures {
-		if !feature.IsRegistered(name) {
-			t.Errorf("slotFeatures has %q, which this build doesn't", name)
+		want := beCLI != nil || !slices.Contains(cliFeatures, name)
+		if got := feature.IsRegistered(name); got != want {
+			t.Errorf("feature %q of slotFeatures: registered is %v; want %v", name, got, want)
 		}
 	}
 
@@ -76,11 +94,10 @@ func TestSlotFeaturesReviewed(t *testing.T) {
 		"desktop_sessions", // Windows only
 		"dns",
 		"drive", // needs shares, which only the host's owner can add
-		"flashappliance", "gro", "health", "hujsonconf",
-		"identityfederation", "ipnbus", "iptables", "listenrawdisco",
-		"logtail", "nattraversal", "netstack", "networkmanager", "oauthkey",
-		"osrouter", "outboundproxy", "peerapiclient", "peerapiserver",
-		"qrcodes", "resolved", "serve", "synology", "systray",
+		"flashappliance", "gro", "health", "hujsonconf", "ipnbus", "iptables",
+		"listenrawdisco", "logtail", "nattraversal", "netstack",
+		"networkmanager", "osrouter", "outboundproxy", "peerapiclient",
+		"peerapiserver", "qrcodes", "resolved", "serve", "synology", "systray",
 		"udptransport", "unixsocketidentity", "useexitnode", "usermetrics",
 		"useroutes", "webbrowser", "webclient",
 	}

@@ -31,6 +31,9 @@ import (
 //   - remoteconfig lets the control server use all of the LocalAPI, if the
 //     user has allowed that. It needs c2n, but shouldn't depend on it being off.
 //
+// A tailscaled built with the tag ts_include_cli is also the tailscale command,
+// and then the features that only that uses are registered in both.
+//
 // To add a feature from a new release, first find out what it does when the
 // control server or a peer asks, and what it changes on the host.
 var slotFeatures = []string{
@@ -40,7 +43,8 @@ var slotFeatures = []string{
 	"androiddns", // only on Android kernels
 	"appconnectors",
 	"aws",
-	"bird", // needs --bird-socket
+	"awsparamstore", // only "tailscale up" uses it
+	"bird",          // needs --bird-socket
 	"capture",
 	"connreject",
 	"debugportmapper",
@@ -48,10 +52,12 @@ var slotFeatures = []string{
 	"doctor",
 	"exitnodehealth",
 	"favorites",
+	"identityfederation", // only "tailscale up" uses it
 	"kube",
 	"linkspeed",
 	"linuxdnsfight", // only with the stock DNS configurators
 	"netlog",
+	"oauthkey", // only "tailscale up" uses it
 	"portmapper",
 	"posture",     // the control server asks through c2n
 	"relayserver", // needs a local setting
