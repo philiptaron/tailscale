@@ -1,0 +1,25 @@
+# Runs the tailnet in slot %i, 1 to 63, beside the host's main tailnet, which
+# tailscaled.service runs.
+
+[Unit]
+Description=Tailscale node agent for tailnet slot %i
+Documentation=https://tailscale.com/docs/
+Wants=network-pre.target
+After=network-pre.target NetworkManager.service systemd-resolved.service
+
+[Service]
+# With these the tailnet's control server could change or inspect the host, or
+# reach the LAN. An extra slot refuses to start with them.
+Environment=TS_DISABLE_FEATURE=c2n,captiveportal,clientupdate,conn25,portlist,remoteconfig
+ExecStart=/usr/sbin/tailscaled --slot=%i --port=0
+ExecStopPost=/usr/sbin/tailscaled --slot=%i --cleanup
+
+Restart=on-failure
+
+RuntimeDirectory=tailscale-%i
+RuntimeDirectoryMode=0755
+StateDirectory=tailscale-%i
+StateDirectoryMode=0700
+CacheDirectory=tailscale-%i
+CacheDirectoryMode=0750
+Type=notify
