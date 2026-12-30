@@ -72,6 +72,7 @@ var slotAnswers = map[string][]string{
 	"ping":         {"Endpoint", "PeerRelay"},
 	"routecheck":   nil,
 	"services":     nil,
+	"slot-dns":     nil,
 	"status":       {"Addrs", "AuthURL", "CurAddr", "PeerRelay"},
 	"tka/status":   nil,
 	"whois":        {"Endpoints"},

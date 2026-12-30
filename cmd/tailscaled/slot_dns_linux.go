@@ -7,10 +7,12 @@ package main
 
 import (
 	"cmp"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"net"
+	"net/http"
 	"net/netip"
 	"regexp"
 	"slices"
@@ -19,6 +21,7 @@ import (
 
 	"tailscale.com/health"
 	"tailscale.com/ipn/ipnext"
+	"tailscale.com/ipn/localapi"
 	"tailscale.com/net/dns"
 	"tailscale.com/net/dns/publicdns"
 	"tailscale.com/net/tsaddr"
@@ -71,6 +74,7 @@ func useSlotDNS(d *slotDNS) {
 			OnLinkDomains: d.setLinks,
 		})
 	})
+	localapi.Register("slot-dns", d.serveUse)
 	ipnext.RegisterExtension("slot", func(_ logger.Logf, b ipnext.SafeBackend) (ipnext.Extension, error) {
 		if m, ok := b.Sys().DNSManager.GetOK(); ok {
 			d.setManager(m)
@@ -216,6 +220,23 @@ func (d *slotDNS) filterConfig(cfg dns.Config) dns.Config {
 	d.accepted, d.refused = accepted, refused
 	reportUnused(d.health, unusedDNS, refused, strings.Compare)
 	return ret
+}
+
+// serveUse tells "tailscale dns status" which of the tailnet's settings are used.
+func (d *slotDNS) serveUse(h *localapi.Handler, w http.ResponseWriter, r *http.Request) {
+	if !h.PermitRead {
+		http.Error(w, "slot-dns access denied", http.StatusForbidden)
+		return
+	}
+	domains := []string{}
+	d.mu.Lock()
+	for _, name := range d.accepted {
+		domains = append(domains, name.WithoutTrailingDot())
+	}
+	notUsed := newReasons(d.refused, nil, strings.Compare)
+	d.mu.Unlock() // because a client can take its time to read
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string][]string{"Domains": domains, "NotUsed": notUsed})
 }
 
 // unusedDNS makes "tailscale status" list the DNS settings that an extra slot

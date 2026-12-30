@@ -183,6 +183,10 @@ func slotTestAnswers(addr func(string) string) map[string]any {
 				{Name: "b.work.ts.net", Value: "192.168.7.9"},
 			},
 		},
+		"slot-dns": &slotDNSUse{
+			Domains: []string{"work.ts.net", "corp.example"},
+			NotUsed: []string{"DNS server " + addr(self) + " for corp.example (it is this host)"},
+		},
 		"dns-osconfig": &apitype.DNSOSConfig{Nameservers: []string{addr("100.100.100.100")}, MatchDomains: []string{"work.ts.net"}},
 		"dns-query":    &apitype.DNSQueryResponse{Bytes: testDNSAnswer, Resolvers: []*dnstype.Resolver{resolver(addr(peer))}},
 	}
@@ -312,12 +316,12 @@ func TestSlotAnswersReviewed(t *testing.T) {
 	}
 }
 
-// TestSlotAddrsInCommands compares commands about the main tailnet to the same
-// ones about slot 1, for a device that has the same addresses in both tailnets.
-func TestSlotAddrsInCommands(t *testing.T) {
+// newSlotRunner returns a function that runs commands with [slotTestAnswers]. It
+// returns their output, and the requests to tailscaled.
+func newSlotRunner(t *testing.T) (run func(slot, cmd string) (output, reqs string)) {
+	t.Helper()
 	answers := slotTestAnswers(sameAddr)
 	var requests bytes.Buffer
-	defer log.SetFlags(log.Flags())
 	argsFor := fakeTailscaled(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/localapi/v0/watch-ipn-bus" { // which is concurrent with others
 			fmt.Fprintln(&requests, r.Method, r.URL.Path, r.URL.Query())
@@ -339,13 +343,10 @@ func TestSlotAddrsInCommands(t *testing.T) {
 			}
 		}
 	})
-	toHost := strings.NewReplacer("100.64.0.", "240.0.0.", "100.100.", "240.36.", "fd7a:115c:a1e0:", "fd7a:115c:a201:")
-	notes := filepath.Join(t.TempDir(), "notes")
-	if err := os.WriteFile(notes, nil, 0600); err != nil {
-		t.Fatal(err)
-	}
-
-	run := func(slot, cmd string) (output, reqs string) {
+	flags := log.Flags()
+	t.Cleanup(func() { log.SetFlags(flags) })
+	return func(slot, cmd string) (output, reqs string) {
+		t.Helper()
 		restoreAfterSlot(t)
 		freshCommands()
 		var out bytes.Buffer
@@ -357,6 +358,20 @@ func TestSlotAddrsInCommands(t *testing.T) {
 		s := regexp.MustCompile(` +`).ReplaceAllString(out.String(), " ") // They align columns.
 		s = strings.ReplaceAll(s, "--slot=1 ", "")
 		return fmt.Sprintf("%serror: %v\n", s, err), requests.String()
+	}
+}
+
+// slot1Addrs replaces the tailnet's addresses in slotTestAnswers by those on the
+// host.
+var slot1Addrs = strings.NewReplacer("100.64.0.", "240.0.0.", "100.100.", "240.36.", "fd7a:115c:a1e0:", "fd7a:115c:a201:")
+
+// TestSlotAddrsInCommands compares commands about the main tailnet to the same
+// ones about slot 1, for a device that has the same addresses in both tailnets.
+func TestSlotAddrsInCommands(t *testing.T) {
+	run := newSlotRunner(t)
+	notes := filepath.Join(t.TempDir(), "notes")
+	if err := os.WriteFile(notes, nil, 0600); err != nil {
+		t.Fatal(err)
 	}
 	for _, cmd := range []string{
 		"status",
@@ -387,8 +402,6 @@ func TestSlotAddrsInCommands(t *testing.T) {
 		"file cp " + notes + " 100.64.0.5:",
 		"file cp " + notes + " [fd7a:115c:a1e0::5]:",
 		"serve status",
-		"dns status --all",
-		"dns status --all --json",
 		"dns query a.example",
 		"lock status",
 		"lock status --json",
@@ -400,8 +413,8 @@ func TestSlotAddrsInCommands(t *testing.T) {
 			if localClient.Transport != nil {
 				t.Error("the main tailnet's commands use a transport of their own")
 			}
-			got, reqs := run("1", toHost.Replace(cmd))
-			if want := toHost.Replace(tailnet); got != want {
+			got, reqs := run("1", slot1Addrs.Replace(cmd))
+			if want := slot1Addrs.Replace(tailnet); got != want {
 				t.Errorf("got:\n%s\nwant:\n%s", got, want)
 			}
 			if got2, reqs2 := run("1", cmd); got2 != got || reqs2 != reqs {
@@ -442,6 +455,51 @@ func TestSlotDebug(t *testing.T) {
 		if got, want := strings.Contains(root.Subcommands[i].LongHelp, "--slot"), tt.slot == "1"; got != want {
 			t.Errorf("slot %s: the help of %q mentions slots: %v; want %v", tt.slot, tt.cmd, got, want)
 		}
+	}
+}
+
+// TestSlotDNSStatus checks that "dns status" says what a slot uses, and that the
+// rest is as for the main tailnet.
+func TestSlotDNSStatus(t *testing.T) {
+	run := newSlotRunner(t)
+	for _, cmd := range []string{"dns status", "dns status --all"} {
+		const use = `
+=== What slot 1 uses ===
+
+The settings further down are those that the tailnet sent. This host only uses
+them for names in these domains:
+ - work.ts.net
+ - corp.example
+
+It doesn't use:
+ - DNS server 240.0.0.3 for corp.example (it is this host)
+`
+		main, _ := run("0", cmd)
+		if got, _ := run("1", cmd); got != use+slot1Addrs.Replace(main) || !strings.HasSuffix(got, "error: <nil>\n") {
+			t.Errorf("%s printed:\n%s\nwant:\n%s\nand:\n%s", cmd, got, use, main)
+		}
+	}
+
+	parse := func(slot string) map[string]any {
+		t.Helper()
+		out, _ := run(slot, "dns status --json")
+		j, ok := strings.CutSuffix(out, "error: <nil>\n")
+		var m map[string]any
+		if err := json.Unmarshal([]byte(j), &m); err != nil || !ok {
+			t.Fatalf("slot %s: %v\n%s", slot, err, out)
+		}
+		return m
+	}
+	got, want := parse("1"), parse("0")
+	use, _ := json.Marshal(got["Slot"])
+	if want := `{"Domains":["work.ts.net","corp.example"],"NotUsed":["DNS server 240.0.0.3 for corp.example (it is this host)"]}`; string(use) != want {
+		t.Errorf("slot 1 uses %s; want %s", use, want)
+	}
+	delete(got, "Slot")
+	g, _ := json.Marshal(got)
+	w, _ := json.Marshal(want)
+	if string(g) != slot1Addrs.Replace(string(w)) {
+		t.Errorf("got:\n%s\nwant:\n%s", g, slot1Addrs.Replace(string(w)))
 	}
 }
 
