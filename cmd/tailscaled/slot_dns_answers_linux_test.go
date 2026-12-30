@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -154,6 +155,9 @@ func addrsIn(m dnsmessage.Message) string {
 			add(b.AAAA[:], 16)
 		case *dnsmessage.HTTPSResource:
 			for _, p := range b.Params {
+				if len(p.Value) == 0 {
+					ret = append(ret, "none")
+				}
 				switch p.Key {
 				case dnsmessage.SVCParamIPv4Hint:
 					add(p.Value, 4)
@@ -164,6 +168,28 @@ func addrsIn(m dnsmessage.Message) string {
 		}
 	}
 	return strings.Join(ret, " ")
+}
+
+// withoutAddrs describes all else in a DNS message.
+func withoutAddrs(m dnsmessage.Message) string {
+	m.AuthenticData = false
+	var ret strings.Builder
+	fmt.Fprintf(&ret, "%+v %v\n", m.Header, m.Questions)
+	for _, records := range [][]dnsmessage.Resource{m.Answers, m.Authorities, m.Additionals} {
+		ret.WriteString("records:\n")
+		for _, r := range records {
+			switch b := r.Body.(type) {
+			case *dnsmessage.AResource, *dnsmessage.AAAAResource:
+				continue
+			case *dnsmessage.HTTPSResource:
+				b.DeleteParam(dnsmessage.SVCParamIPv4Hint)
+				b.DeleteParam(dnsmessage.SVCParamIPv6Hint)
+			}
+			h := r.Header
+			fmt.Fprintf(&ret, "%v %v %v %v %+v\n", h.Name, h.Type, h.Class, h.TTL, r.Body)
+		}
+	}
+	return ret.String()
 }
 
 // newTestSlotDNSManager returns the DNS manager of slot 1 on a private host. The
@@ -194,6 +220,7 @@ func newTestSlotDNSManager(t *testing.T, work, host func(network string, q []byt
 		Hosts: map[dnsname.FQDN][]netip.Addr{
 			"peer.work.ts.net.": {netip.MustParseAddr("100.64.0.5"), netip.MustParseAddr("fd7a:115c:a1e0::5")},
 			"db.work.ts.net.":   {netip.MustParseAddr("10.1.1.6")},
+			"self.work.ts.net.": {netip.MustParseAddr("127.0.0.1")},
 		},
 	}); err != nil {
 		t.Fatal(err)
@@ -214,29 +241,39 @@ func TestSlotDNSAnswers(t *testing.T) {
 	cname := func(from, to string) dnsmessage.Resource {
 		return dnsmessage.Resource{Header: header(from, dnsmessage.TypeCNAME), Body: &dnsmessage.CNAMEResource{CNAME: name(to)}}
 	}
+	// Addresses that a name in the tailnet can't have are everywhere.
 	https := dnsmessage.SVCBResource{Priority: 1, Target: name("svc.corp.example")}
 	https.SetParam(dnsmessage.SVCParamALPN, []byte("\x02h2"))
-	https.SetParam(dnsmessage.SVCParamIPv4Hint, []byte{100, 64, 0, 5, 10, 1, 1, 5})
-	https.SetParam(dnsmessage.SVCParamIPv6Hint, netip.MustParseAddr("fd7a:115c:a1e0::5").AsSlice())
+	https.SetParam(dnsmessage.SVCParamIPv4Hint, []byte{100, 64, 0, 5, 240, 64, 0, 5, 10, 1, 1, 5})
+	https.SetParam(dnsmessage.SVCParamIPv6Hint, slices.Concat(netip.IPv6Loopback().AsSlice(), netip.MustParseAddr("fd7a:115c:a1e0::5").AsSlice()))
+	onlyRefused := dnsmessage.SVCBResource{Priority: 1, Target: name("svc.corp.example")}
+	onlyRefused.SetParam(dnsmessage.SVCParamIPv4Hint, []byte{240, 64, 0, 5})
+	onlyRefused.SetParam(dnsmessage.SVCParamIPv6Hint, netip.IPv6Loopback().AsSlice())
 
 	// All servers have the same records, so only the domain decides.
 	answers := map[string]dnsmessage.Message{}
 	for _, domain := range []string{"corp.example", "main.example"} {
 		answers["peer."+domain+". TypeA"] = dnsmessage.Message{Answers: []dnsmessage.Resource{
-			addrRecord("peer."+domain, "100.64.0.5"), addrRecord("peer."+domain, "10.1.1.5"),
+			addrRecord("peer."+domain, "100.64.0.5"), addrRecord("peer."+domain, "240.64.0.5"), addrRecord("peer."+domain, "10.1.1.5"),
 		}}
 		answers["peer."+domain+". TypeAAAA"] = dnsmessage.Message{Answers: []dnsmessage.Resource{
-			addrRecord("peer."+domain, "fd7a:115c:a1e0::5"), addrRecord("peer."+domain, "fd00:5::5"),
+			addrRecord("peer."+domain, "::1"), addrRecord("peer."+domain, "fd7a:115c:a1e0::5"), addrRecord("peer."+domain, "fd00:5::5"),
 		}}
-		answers["db."+domain+". TypeA"] = dnsmessage.Message{Answers: []dnsmessage.Resource{addrRecord("db."+domain, "10.1.1.5")}}
+		answers["self."+domain+". TypeA"] = dnsmessage.Message{Answers: []dnsmessage.Resource{
+			cname("self."+domain, "www.elsewhere.example"), addrRecord("www.elsewhere.example", "127.0.0.1"),
+		}}
+		answers["self."+domain+". TypeHTTPS"] = dnsmessage.Message{Answers: []dnsmessage.Resource{
+			{Header: header("self."+domain, dnsmessage.TypeHTTPS), Body: &dnsmessage.HTTPSResource{SVCBResource: onlyRefused}},
+		}}
+		answers["db."+domain+". TypeA"] = dnsmessage.Message{Answers: []dnsmessage.Resource{addrRecord("db."+domain, "10.1.1.5"), addrRecord("db."+domain, "192.168.1.1")}}
 		answers["www."+domain+". TypeA"] = dnsmessage.Message{Answers: []dnsmessage.Resource{
 			cname("www."+domain, "www.elsewhere.example"), cname("www.elsewhere.example", "peer.main.ts.net"), addrRecord("peer.main.ts.net", "100.64.0.5"),
 		}}
 		answers["more."+domain+". TypeNS"] = dnsmessage.Message{
 			Header:      dnsmessage.Header{Authoritative: true, AuthenticData: true},
 			Answers:     []dnsmessage.Resource{{Header: header("more."+domain, dnsmessage.TypeNS), Body: &dnsmessage.NSResource{NS: name("ns1." + domain)}}},
-			Authorities: []dnsmessage.Resource{addrRecord("ns1."+domain, "100.64.0.6")},
-			Additionals: []dnsmessage.Resource{addrRecord("ns1."+domain, "100.64.0.7")},
+			Authorities: []dnsmessage.Resource{addrRecord("ns1."+domain, "100.64.0.6"), addrRecord("ns1."+domain, "240.64.0.6")},
+			Additionals: []dnsmessage.Resource{addrRecord("ns1."+domain, "240.64.0.7"), addrRecord("ns1."+domain, "100.64.0.7")},
 		}
 		answers["svc."+domain+". TypeHTTPS"] = dnsmessage.Message{Answers: []dnsmessage.Resource{
 			{Header: header("svc."+domain, dnsmessage.TypeHTTPS), Body: &dnsmessage.HTTPSResource{SVCBResource: https}},
@@ -328,23 +365,8 @@ func TestSlotDNSAnswers(t *testing.T) {
 					if got.AuthenticData {
 						t.Error("the answer claims to be the original one")
 					}
-					// All the rest is the same.
-					for _, m := range []*dnsmessage.Message{&got, &before} {
-						m.AuthenticData = false
-						for _, r := range slices.Concat(m.Answers, m.Authorities, m.Additionals) {
-							switch b := r.Body.(type) {
-							case *dnsmessage.AResource:
-								b.A = [4]byte{}
-							case *dnsmessage.AAAAResource:
-								b.AAAA = [16]byte{}
-							case *dnsmessage.HTTPSResource:
-								b.SetParam(dnsmessage.SVCParamIPv4Hint, nil)
-								b.SetParam(dnsmessage.SVCParamIPv6Hint, nil)
-							}
-						}
-					}
-					if got.GoString() != before.GoString() {
-						t.Errorf("more than the addresses has changed: got\n%#v; want\n%#v", got, before)
+					if got, want := withoutAddrs(got), withoutAddrs(before); got != want {
+						t.Errorf("more than the addresses has changed: got\n%s; want\n%s", got, want)
 					}
 				})
 			}
@@ -355,12 +377,14 @@ func TestSlotDNSAnswers(t *testing.T) {
 			changed("www.corp.example", dnsmessage.TypeA, "240.0.0.5")
 			changed("more.corp.example", dnsmessage.TypeNS, "240.0.0.6 240.0.0.7")
 			changed("svc.corp.example", dnsmessage.TypeHTTPS, "240.0.0.5 10.1.1.5 fd7a:115c:a201::5")
+			changed("self.corp.example", dnsmessage.TypeA, "")
+			changed("self.corp.example", dnsmessage.TypeHTTPS, "")
 			unchanged("db.corp.example", dnsmessage.TypeA, work)
 			unchanged("txt.corp.example", dnsmessage.TypeTXT, work)
 			unchanged("odd.corp.example", 4711, work)
 			unchanged("none.corp.example", dnsmessage.TypeA, work)
 
-			for _, n := range []string{"peer", "db", "www", "none", "big"} {
+			for _, n := range []string{"peer", "db", "www", "self", "none", "big"} {
 				unchanged(n+".main.example", dnsmessage.TypeA, host)
 			}
 			unchanged("peer.main.example", dnsmessage.TypeAAAA, host)
@@ -382,6 +406,11 @@ func TestSlotDNSAnswers(t *testing.T) {
 			}
 
 			// What tailscaled itself knows.
+			run("self.work.ts.net", dnsmessage.TypeA, func(t *testing.T, q []byte) {
+				if got := unpackDNS(t, query(t, network, q)); addrsIn(got) != "" || got.RCode != dnsmessage.RCodeSuccess {
+					t.Errorf("answer is %+v; want one without records", got)
+				}
+			})
 			for ip, typ := range map[string]dnsmessage.Type{"240.0.0.5": dnsmessage.TypeA, "fd7a:115c:a201::5": dnsmessage.TypeAAAA} {
 				run("peer.work.ts.net", typ, func(t *testing.T, q []byte) {
 					if got := addrsIn(unpackDNS(t, query(t, network, q))); got != ip {
@@ -418,6 +447,31 @@ func TestSlotDNSAnswers(t *testing.T) {
 	}
 }
 
+// TestSlotDNSWhyRefuseAddr checks which addresses names in the tailnet can have.
+func TestSlotDNSWhyRefuseAddr(t *testing.T) {
+	const (
+		wrong = "no name has an address like that"
+		other = "it is for another tailnet on this host"
+	)
+	d := &slotDNS{slot: 2}
+	for ip, want := range map[string]string{
+		"240.64.0.0": "", "240.127.255.255": "", "fd7a:115c:a202::5": "",
+		// Outside the tailnet.
+		"10.1.2.3": "", "172.17.0.1": "", "192.168.1.1": "", "8.8.8.8": "", "::ffff:10.1.2.3": "",
+		"fd00:1::1": "", "2001:4860:4860::8888": "", "64:ff9b::c0a8:101": "",
+
+		"127.0.0.1": wrong, "127.0.0.53": wrong, "0.0.0.0": wrong, "169.254.169.254": wrong, "224.0.0.251": wrong,
+		"::1": wrong, "::": wrong, "fe80::1": wrong, "ff02::fb": wrong, "ff0e::1": wrong, "::ffff:127.0.0.1": wrong,
+
+		"100.64.0.5": other, "100.100.100.100": other, "240.0.0.5": other, "240.128.0.5": other, "255.191.255.255": other,
+		"fd7a:115c:a1e0::5": other, "fd7a:115c:a201::5": other, "fd7a:115c:a23f::5": other, "::ffff:100.64.0.5": other,
+	} {
+		if got := d.whyRefuseAddr(netip.MustParseAddr(ip)); got != want {
+			t.Errorf("%s: %q; want %q", ip, got, want)
+		}
+	}
+}
+
 // TestSlotDNSAnswerGrows checks that an answer that gets longer still fits, or
 // that the client asks for it with TCP.
 func TestSlotDNSAnswerGrows(t *testing.T) {
@@ -440,9 +494,9 @@ func TestSlotDNSAnswerGrows(t *testing.T) {
 	if len(a) > 512 {
 		t.Fatalf("the answer has %d bytes", len(a))
 	}
-	d := &slotDNS{slot: 1}
+	d := newTestSlotDNS(t, "host.work.ts.net.")
 	for _, family := range []string{"udp", "tcp"} {
-		b, err := d.toHost(q, a, family)
+		b, err := d.toHost(h.Questions[0].Name, q, a, family)
 		if err != nil {
 			t.Fatal(err)
 		}
