@@ -555,6 +555,9 @@ func TestSlotIgnoresSettings(t *testing.T) {
 			t.Errorf("the slot takes traffic to %s: %s", dst, got)
 		}
 	}
+	if st, err := n.slot1.StatusWithoutPeers(t.Context()); err != nil || !strings.Contains(strings.Join(st.Health, "\n"), "0.0.0.0/0 (only the main tailnet can use an exit node)") {
+		t.Errorf("status doesn't say that the slot ignores the exit node: %+v, %v", st, err)
+	}
 	for _, dst := range lan {
 		for _, network := range []string{"tcp", "udp"} {
 			before := n.hits["lan"].Load()
