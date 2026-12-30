@@ -6,6 +6,8 @@
 package main
 
 import (
+	"crypto/sha256"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -59,6 +61,22 @@ func newTestTailnet(t *testing.T, name string, derp *tailcfg.DERPMap) *testTailn
 		srv.Close()
 	})
 	return &testTailnet{control, name}
+}
+
+// runDERP runs a DERP server at wanAddr.
+func runDERP(t *testing.T) *tailcfg.DERPMap {
+	t.Helper()
+	dm := integration.RunDERPAndSTUN(t, logger.Discard, wanAddr)
+	// Extra slots check its certificate.
+	n := dm.Regions[1].Nodes[0]
+	conn, err := tls.Dial("tcp", fmt.Sprintf("%s:%d", wanAddr, n.DERPPort), &tls.Config{InsecureSkipVerify: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	n.InsecureForTests = false
+	n.CertName = fmt.Sprintf("sha256-raw:%x", sha256.Sum256(conn.ConnectionState().PeerCertificates[0].Raw))
+	return dm
 }
 
 // testDaemon is a running tailscaled.
@@ -180,7 +198,7 @@ func TestSlotPolicyFile(t *testing.T) {
 	}
 	addWAN(t)
 	const key = "tskey-auth-from-slot0"
-	tn := newTestTailnet(t, "work", integration.RunDERPAndSTUN(t, logger.Discard, wanAddr))
+	tn := newTestTailnet(t, "work", runDERP(t))
 	tn.control.RequireAuthKey = key
 	writePolicy := func(dir string) {
 		t.Helper()

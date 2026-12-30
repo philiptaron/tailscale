@@ -366,7 +366,7 @@ func NewDirect(opts Options) (*Direct, error) {
 		// zstd compression per naclbox.
 		tr.DisableCompression = true
 
-		httpc = &http.Client{Transport: tr}
+		httpc = &http.Client{Transport: tr, CheckRedirect: HookCheckRedirect.GetOrNil()}
 	}
 
 	c := &Direct{
@@ -1303,6 +1303,9 @@ func (c *Direct) sendMapRequest(ctx context.Context, isStreaming bool, nu Netmap
 			return err
 		}
 		watchdogTimer.Stop()
+		if f, ok := HookFilterMapResponse.GetOk(); ok {
+			f(&resp)
+		}
 
 		metricMapResponseMessages.Add(1)
 
@@ -1756,6 +1759,7 @@ func (c *Direct) getNoiseClient() (*ts2021.Client, error) {
 		if err != nil {
 			return nil, err
 		}
+		nc.CheckRedirect = HookCheckRedirect.GetOrNil()
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		c.noiseClient = nc
