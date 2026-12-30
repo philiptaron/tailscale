@@ -57,7 +57,7 @@ func newTestTailnet(t *testing.T, name string, derp *tailcfg.DERPMap) *testTailn
 	control := &testcontrol.Server{
 		Logf:            logger.Discard,
 		DERPMap:         derp,
-		MagicDNSDomain:  name + ".test",
+		MagicDNSDomain:  name + ".ts.net",
 		ExplicitBaseURL: "http://" + ln.Addr().String(),
 		AllOnline:       true,
 		// This gives a peer more rights on this host.
@@ -106,33 +106,8 @@ func startDaemon(t *testing.T, on func(func()), name, flags, socket string) *tes
 	// t.Context is done before cleanup functions run.
 	c := tailscaled(t, flags)
 	cmd := &exec.Cmd{Path: c.Path, Args: c.Args, Env: c.Env, SysProcAttr: c.SysProcAttr}
-	log, err := os.CreateTemp("/run", "log")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer log.Close()
-	cmd.Stdout, cmd.Stderr = log, log
-	started, stopped := make(chan error), make(chan struct{})
-	go func() {
-		// The kernel kills the daemon when the thread that started it ends.
-		runtime.LockOSThread()
-		on(func() {
-			started <- cmd.Start()
-			<-stopped
-		})
-	}()
-	if err := <-started; err != nil {
-		t.Fatal(err)
-	}
-	var once sync.Once
-	d := &testDaemon{&local.Client{Socket: socket, UseSocketOnly: true}, name, log.Name(), func(sig syscall.Signal) (err error) {
-		once.Do(func() {
-			defer close(stopped)
-			cmd.Process.Signal(sig)
-			err = cmd.Wait()
-		})
-		return err
-	}}
+	logFile, stop := startProcess(t, on, cmd)
+	d := &testDaemon{&local.Client{Socket: socket, UseSocketOnly: true}, name, logFile, stop}
 	t.Cleanup(func() {
 		if err := d.stop(syscall.SIGTERM); err != nil {
 			t.Errorf("%s: %v", name, err)
@@ -148,6 +123,43 @@ func startDaemon(t *testing.T, on func(func()), name, flags, socket string) *tes
 		t.Fatalf("%s: %v", name, err)
 	}
 	return d
+}
+
+// startProcess starts a program that ends with the test at the latest, on the
+// host that on runs a function on. It returns the file that has the output, and a
+// function that stops the program and returns how it ended.
+func startProcess(t *testing.T, on func(func()), cmd *exec.Cmd) (logFile string, stop func(syscall.Signal) error) {
+	t.Helper()
+	log, err := os.CreateTemp("/run", "log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+	cmd.Stdout, cmd.Stderr = log, log
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+	}
+	started, stopped := make(chan error), make(chan struct{})
+	go func() {
+		// The kernel kills the process when the thread that started it ends.
+		runtime.LockOSThread()
+		on(func() {
+			started <- cmd.Start()
+			<-stopped
+		})
+	}()
+	if err := <-started; err != nil {
+		t.Fatal(err)
+	}
+	var once sync.Once
+	return log.Name(), func(sig syscall.Signal) (err error) {
+		once.Do(func() {
+			defer close(stopped)
+			cmd.Process.Signal(sig)
+			err = cmd.Wait()
+		})
+		return err
+	}
 }
 
 func (d *testDaemon) log(t *testing.T) string {
