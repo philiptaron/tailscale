@@ -87,6 +87,27 @@ func TestCutSlot(t *testing.T) {
 	}
 }
 
+func TestCutSlotForCompletion(t *testing.T) {
+	for _, tt := range []struct {
+		args string
+		slot tsaddr.Slot
+		rest string
+	}{
+		{"status --slot=1 --js", 1, "status --js"},
+		{"--slot 1 ping --slot=1 ho", 1, "ping ho"},
+		{"status --slot=1", 0, "status --slot=1"}, // still being typed
+		{"--slot 1", 0, "--slot 1"},
+		{"st", 0, "st"},
+		{"", 0, ""},
+	} {
+		prefix := []string{"completion", "__complete", "--descs=true", "--"}
+		slot, rest := cutSlotForCompletion(newRootCmd(), slices.Concat(prefix, strings.Fields(tt.args)))
+		if want := slices.Concat(prefix, strings.Fields(tt.rest)); slot != tt.slot || !slices.Equal(rest, want) {
+			t.Errorf("completing %q: slot %d, %q; want slot %d, %q", tt.args, slot, rest, tt.slot, want)
+		}
+	}
+}
+
 // TestSlotEverySubcommand checks that --slot works before and after each
 // subcommand, and that none has a --slot of its own.
 func TestSlotEverySubcommand(t *testing.T) {
