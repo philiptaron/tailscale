@@ -163,8 +163,12 @@ func (d *testDaemon) useDNS(t *testing.T, on bool) {
 // /etc/resolv.conf.
 func lookup(t *testing.T, name string, typ dnsmessage.Type) string {
 	t.Helper()
-	b, err := os.ReadFile("/etc/resolv.conf")
-	if err != nil {
+	var b []byte
+	if err := tstest.WaitFor(5*time.Second, func() (err error) {
+		// tailscaled moves the old file away before it writes a new one.
+		b, err = os.ReadFile("/etc/resolv.conf")
+		return err
+	}); err != nil {
 		t.Fatal(err)
 	}
 	for line := range strings.Lines(string(b)) {
