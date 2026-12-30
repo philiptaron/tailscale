@@ -24,6 +24,7 @@ import (
 
 	"tailscale.com/client/local"
 	"tailscale.com/ipn"
+	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/net/tsaddr"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tstest"
@@ -426,5 +427,102 @@ func TestSlotDaemons(t *testing.T) {
 				t.Errorf("from the work tailnet to port %d: %v", port, err)
 			}
 		}
+	}
+}
+
+// TestSlotIgnoresSettings checks that an extra slot neither uses an exit node nor
+// forwards traffic from its tailnet, even if it is told to. The command line
+// refuses such settings, but the LocalAPI doesn't.
+func TestSlotIgnoresSettings(t *testing.T) {
+	if !onPrivateHost(t) {
+		return
+	}
+	n := newDaemonNet(t)
+	status := func(d *testDaemon) *ipnstate.PeerStatus {
+		st, err := d.StatusWithoutPeers(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st.Self
+	}
+	lan := []netip.Addr{netip.MustParseAddr("10.1.0.2"), netip.MustParseAddr("fd00:1::2")}
+	routes := prefixes("10.1.0.0/30", "fd00:1::/64")
+	via, err := tsaddr.MapVia(7, routes[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	routes = append(routes, via)
+	lan = append(lan, via.Addr().Next().Next()) // also 10.1.0.2
+
+	exitRoutes := prefixes("0.0.0.0/0", "::/0", "192.168.0.0/16", "203.0.113.0/24", "fd05::/32", "2001:db8:5::/48")
+	subnetHosts := []string{"192.168.1.1", "203.0.113.5", "fd05::1", "2001:db8:5::1"}
+	n.workHost.do(func() {
+		for _, addr := range subnetHosts {
+			ip(t, "addr add "+addr+" dev lo")
+		}
+	})
+	if _, err := n.workPeer.EditPrefs(t.Context(), &ipn.MaskedPrefs{
+		Prefs:              ipn.Prefs{AdvertiseRoutes: exitRoutes},
+		AdvertiseRoutesSet: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := n.slot1.EditPrefs(t.Context(), &ipn.MaskedPrefs{
+		Prefs:              ipn.Prefs{AdvertiseRoutes: routes, ExitNodeID: status(n.workPeer).ID},
+		AdvertiseRoutesSet: true,
+		ExitNodeIDSet:      true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	n.work.control.SetSubnetRoutes(status(n.workPeer).PublicKey, exitRoutes)
+	n.work.control.SetSubnetRoutes(status(n.slot1).PublicKey, routes)
+
+	routeTo := func(dst string) string { return ip(t, "route get "+dst) }
+	if err := tstest.WaitFor(10*time.Second, func() error {
+		for _, dst := range subnetHosts {
+			if got := routeTo(dst); !strings.Contains(got, " dev tailscale1 ") {
+				return fmt.Errorf("the slot doesn't have its new route: %s", got)
+			}
+		}
+		var got string
+		n.workHost.do(func() { got = ip(t, "route get "+lan[2].String()) })
+		if !strings.Contains(got, " dev tailscale0 ") {
+			return fmt.Errorf("the peer doesn't use this host as a router: %s", got)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, dst := range subnetHosts {
+		dst := netip.MustParseAddr(dst)
+		want := "work " + n.self4.String()
+		if dst.Is6() {
+			want = "work " + n.self6.String()
+		}
+		if got, err := ask(t, nil, "tcp", dst, 5*time.Second); got != want {
+			t.Errorf("to %v: got %q, %v; want %q", dst, got, err, want)
+		}
+		if got, err := n.slot1.ask(t, "tcp", dst, 5*time.Second); got != want {
+			t.Errorf("slot 1 to %v: got %q, %v; want %q", dst, got, err, want)
+		}
+	}
+	for _, dst := range []string{"8.8.8.8", "2001:4860:4860::8888", "10.1.0.2", "fd00:1::2"} {
+		if got := routeTo(dst); strings.Contains(got, "tailscale1") {
+			t.Errorf("the slot takes traffic to %s: %s", dst, got)
+		}
+	}
+	for _, dst := range lan {
+		for _, network := range []string{"tcp", "udp"} {
+			before := n.hits["lan"].Load()
+			got, err := ask(t, n.workHost, network, dst, 500*time.Millisecond)
+			if err == nil || n.hits["lan"].Load() != before {
+				t.Errorf("%s from the work tailnet to %v on the LAN got through: %q", network, dst, got)
+			}
+		}
+	}
+	// It still works.
+	host := tsaddr.Slot(1).ToHost(n.peer4)
+	if got, err := ask(t, nil, "tcp", host, 5*time.Second); got != "work "+n.self4.String() {
+		t.Errorf("to %v: got %q, %v", host, got, err)
 	}
 }
