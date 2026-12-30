@@ -50,6 +50,7 @@ type slotDNS struct {
 // useSlotDNS makes the slot's DNS manager and backend use d.
 func useSlotDNS(d *slotDNS) {
 	dns.HookSlotConfig.Set(d.filterConfig)
+	dns.HookSlotQuery.Set(d.answerQuery)
 	ipnext.RegisterExtension("slot", func(logger.Logf, ipnext.SafeBackend) (ipnext.Extension, error) {
 		return slotExtension{d}, nil
 	})
@@ -244,14 +245,11 @@ func (d *slotDNS) whyRefuseServer(r *dnstype.Resolver) string {
 // addresses under which the host sees the devices in a slot's tailnet.
 func reverseZones(s tsaddr.Slot) []dnsname.FQDN {
 	var zones []dnsname.FQDN
-	b := s.IPv4Range().Addr().As4() // a /10
-	for i := range byte(64) {
-		zones = append(zones, dnsname.FQDN(fmt.Sprintf("%d.%d.in-addr.arpa.", b[1]+i, b[0])))
+	first := s.IPv4Range().Addr().As4()
+	for i := range byte(64) { // The range is a /10, and a zone is a /16.
+		ip := netip.AddrFrom4([4]byte{first[0], first[1] + i})
+		zones = append(zones, dnsname.FQDN(strings.TrimPrefix(reverseName(ip), "0.0.")))
 	}
-	name := "ip6.arpa."
-	b16 := s.IPv6Range().Addr().As16() // a /48
-	for _, b := range b16[:6] {
-		name = fmt.Sprintf("%x.%x.", b&0xf, b>>4) + name
-	}
-	return append(zones, dnsname.FQDN(name))
+	ip := s.IPv6Range().Addr() // a /48
+	return append(zones, dnsname.FQDN(strings.TrimPrefix(reverseName(ip), strings.Repeat("0.", 20))))
 }

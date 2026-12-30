@@ -716,7 +716,7 @@ func (m *Manager) Query(ctx context.Context, bs []byte, family string, from neti
 		return nil, errFullQueue
 	}
 	defer atomic.AddInt32(&m.activeQueriesAtomic, -1)
-	res, err := m.resolver.Query(ctx, bs, family, from)
+	res, err := m.query(ctx, bs, family, from)
 	if err != nil {
 		return nil, err
 	}
