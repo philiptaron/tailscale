@@ -23,6 +23,7 @@ import (
 
 	"github.com/google/nftables"
 	"tailscale.com/client/local"
+	"tailscale.com/feature"
 	"tailscale.com/net/tstun"
 	"tailscale.com/paths"
 	"tailscale.com/tstest"
@@ -52,9 +53,13 @@ func TestHelperTailscaled(t *testing.T) {
 	})
 	printArgs := os.Getenv(printArgsEnv) != ""
 	if printArgs {
+		feature.HookSystemdStatus.SetForTest(func(format string, args ...any) {
+			fmt.Printf("status: "+format+"\n", args...)
+		})
 		// tailscaled runs this hook when it has settled its arguments.
 		loadSyspolicy.SetForTest(func() {
 			fmt.Printf("%+v\n", args)
+			feature.SystemdStatus("Stopped; run 'tailscale %s' to log in", "up")
 			fmt.Println(slotArgsLine(args.tunname, args.socketpath, statePathOrDefault(), os.Getenv("STATE_DIRECTORY")), "policy="+syspolicyFile)
 			os.Exit(0)
 		})
@@ -158,6 +163,12 @@ func TestSlotFlag(t *testing.T) {
 		if err != nil || !strings.HasSuffix(got, "\n"+tt.want) {
 			t.Errorf("with %s: %v\n%s\nwant:\n%s", tt.flags, err, got, tt.want)
 		}
+	}
+	if !strings.Contains(stock, "status: Stopped; run 'tailscale up' to log in\n") {
+		t.Errorf("without --slot:\n%s\nwant the stock status", stock)
+	}
+	if got, err := run("--slot=1"); err != nil || !strings.Contains(got, "status: Stopped; run 'tailscale --slot=1 up' to log in\n") {
+		t.Errorf("with --slot=1: %v\n%s\nwant a status that names the slot", err, got)
 	}
 
 	for _, tt := range []struct{ flags, wantErr string }{
