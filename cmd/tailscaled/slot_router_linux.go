@@ -16,9 +16,11 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/mdlayher/netlink"
 	"golang.org/x/sys/unix"
+	"tailscale.com/health"
 	"tailscale.com/net/tsaddr"
 	"tailscale.com/net/tstun"
 	"tailscale.com/types/logger"
@@ -32,10 +34,17 @@ import (
 // alone.
 type slotRouter struct {
 	logf   logger.Logf
+	health *health.Tracker
 	slot   tsaddr.Slot
 	dev    *tstun.SlotDevice
 	ifName string
 	ifIdx  int
+	events *netlink.Conn // set by Up
+	files  *os.File      // an inotify instance, set by Up; can be nil
+
+	changed  chan struct{} // has a value when there's something to check
+	done     chan struct{} // closed by Close
+	watching sync.WaitGroup
 
 	mu       sync.Mutex
 	closed   bool
@@ -59,12 +68,15 @@ func newSlotRouter(s tsaddr.Slot, opts router.NewOpts) (router.Router, error) {
 		return nil, err
 	}
 	return &slotRouter{
-		logf:   opts.Logf,
-		slot:   s,
-		dev:    dev,
-		ifName: name,
-		ifIdx:  iface.Index,
-		hidden: map[uint8]map[netip.Prefix]string{},
+		logf:    opts.Logf,
+		health:  opts.Health,
+		slot:    s,
+		dev:     dev,
+		ifName:  name,
+		ifIdx:   iface.Index,
+		changed: make(chan struct{}, 1),
+		done:    make(chan struct{}),
+		hidden:  map[uint8]map[netip.Prefix]string{},
 	}, nil
 }
 
@@ -74,10 +86,30 @@ func (r *slotRouter) Up() error {
 	if err := removeSlotPolicy(r.slot); err != nil {
 		return err
 	}
+	group := func(n int) uint32 { return 1 << (n - 1) }
+	// An address comes with a route, and an interface that goes down takes its
+	// routes along, so this covers those, too.
+	events, err := netlink.Dial(unix.NETLINK_ROUTE, &netlink.Config{
+		Groups: group(unix.RTNLGRP_IPV4_ROUTE) | group(unix.RTNLGRP_IPV6_ROUTE) |
+			group(unix.RTNLGRP_IPV4_RULE) | group(unix.RTNLGRP_IPV6_RULE),
+	})
+	if err != nil {
+		return err
+	}
+	r.events = events
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if err := errors.Join(r.setLink(true), r.reconcileLocked()); err != nil {
+		events.Close()
 		return errors.Join(err, removeSlotPolicy(r.slot))
+	}
+	r.watching.Go(r.listen)
+	r.watching.Go(r.watch)
+	if fd, err := unix.InotifyInit1(unix.IN_CLOEXEC | unix.IN_NONBLOCK); err != nil {
+		r.logf("not watching the host's DNS servers: %v", err)
+	} else {
+		r.files = os.NewFile(uintptr(fd), "inotify")
+		r.watching.Go(func() { watchHostDNS(r.files, r.checkSoon) })
 	}
 	return nil
 }
@@ -130,7 +162,11 @@ func (r *slotRouter) Set(cfg *router.Config) error {
 	r.ip4, r.ip6 = ip4, ip6
 	r.accepted, r.refused = accepted, refused
 	r.dev.SetAddrs(ip4, ip6)
-	return r.reconcileLocked()
+	err := r.reconcileLocked()
+	if err != nil {
+		r.checkSoon() // The engine doesn't try again.
+	}
+	return err
 }
 
 // newIn returns the values in list that aren't in old, as strings.
@@ -171,12 +207,19 @@ func logEach(logf logger.Logf, what string, values []string) {
 // Close implements [router.Router]. It removes all that the slot installed.
 func (r *slotRouter) Close() error {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.closed {
+		r.mu.Unlock()
 		return nil
 	}
 	r.closed = true
+	close(r.done)
 	r.dev.SetAddrs(netip.Addr{}, netip.Addr{})
+	if r.events != nil {
+		r.events.Close()
+	}
+	if r.files != nil {
+		r.files.Close()
+	}
 	err := removeSlotPolicy(r.slot)
 	// The interface usually goes away with tailscaled, but it can be a
 	// persistent one.
@@ -188,7 +231,81 @@ func (r *slotRouter) Close() error {
 		}
 		conn.Close()
 	}
-	return errors.Join(err, r.setLink(false))
+	err = errors.Join(err, r.setLink(false))
+	r.mu.Unlock()
+	r.watching.Wait()
+	return err
+}
+
+// checkSoon makes watch look at the host's configuration.
+func (r *slotRouter) checkSoon() {
+	select {
+	case r.changed <- struct{}{}:
+	default:
+	}
+}
+
+// listen calls checkSoon when something on the host changes.
+func (r *slotRouter) listen() {
+	for {
+		_, err := r.events.Receive()
+		select {
+		case <-r.done:
+			return
+		default:
+		}
+		// What changed doesn't matter. An error usually means that there were
+		// too many changes, and some were dropped.
+		r.checkSoon()
+		if err != nil {
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+}
+
+// slotRetryDelay is how long to wait after an error before trying again.
+const slotRetryDelay = 5 * time.Second
+
+// watch keeps the slot's part of the host's network configuration as it should
+// be. That has to follow the host's own routes. And other programs sometimes
+// delete what they don't know.
+func (r *slotRouter) watch() {
+	var retry <-chan time.Time
+	for {
+		select {
+		case <-r.done:
+			return
+		case <-r.changed:
+		case <-retry:
+		}
+
+		start := time.Now()
+		r.mu.Lock()
+		if r.closed {
+			r.mu.Unlock()
+			return
+		}
+		err := r.reconcileLocked()
+		r.mu.Unlock()
+		if err != nil {
+			if retry == nil {
+				r.logf("restoring the slot's addresses, routes and rules: %v", err)
+			}
+			retry = time.After(slotRetryDelay)
+		} else {
+			retry = nil
+		}
+		if err != nil || r.health.RouterHealth() != nil {
+			r.health.SetRouterHealth(err)
+		}
+
+		// Don't take up a CPU when routes change all the time.
+		select {
+		case <-r.done:
+			return
+		case <-time.After(max(20*time.Millisecond, 10*time.Since(start))):
+		}
+	}
 }
 
 // reconcileLocked makes the slot's addresses, routes and policy rules what they
