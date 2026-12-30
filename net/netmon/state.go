@@ -864,7 +864,7 @@ func netInterfaces() ([]Interface, error) {
 	for i := range ifs {
 		ret[i].Interface = &ifs[i]
 	}
-	return ret, nil
+	return filterInterfaces(ret)
 }
 
 // DefaultRouteDetails are the details about a default route returned
