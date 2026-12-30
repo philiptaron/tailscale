@@ -6,12 +6,14 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"os/exec"
 	"runtime"
@@ -22,6 +24,7 @@ import (
 
 	"tailscale.com/client/local"
 	"tailscale.com/ipn"
+	"tailscale.com/net/tsaddr"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tstest"
 	"tailscale.com/tstest/integration"
@@ -30,7 +33,7 @@ import (
 )
 
 // wanAddr is the address of a private host where the control servers of its
-// tailnets are, and their DERP server.
+// tailnets are, and their DERP server. All hosts on its network reach it.
 const wanAddr = "198.51.100.1"
 
 // testTailnet is a tailnet that only exists on a private host's network.
@@ -233,4 +236,195 @@ func TestSlotPolicyFile(t *testing.T) {
 		d := startDaemon(t, onThisHost, "slot1", flags, "/run/tailscale-1/tailscaled.sock")
 		d.login(t, tn, nil)
 	})
+}
+
+// daemonNet is a private host that is in two tailnets, with a peer in each. The
+// peers have the same addresses, and so does this host in both.
+type daemonNet struct {
+	main, work         *testTailnet
+	slot0, slot1       *testDaemon
+	mainPeer, workPeer *testDaemon
+	mainHost, workHost *otherHost
+	lan                *otherHost
+	hits               whoServers
+	self4, peer4       netip.Addr
+	self6, peer6       netip.Addr
+}
+
+func newDaemonNet(t *testing.T) *daemonNet {
+	t.Helper()
+	n := &daemonNet{mainHost: newOtherHost(t), workHost: newOtherHost(t), lan: newOtherHost(t)}
+	sysctl(t, "ipv4/ip_forward", "1")
+	sysctl(t, "ipv6/conf/all/forwarding", "1")
+	ip(t, "addr add "+wanAddr+"/32 dev lo")
+	for i, h := range []*otherHost{n.mainHost, n.workHost, n.lan} {
+		net4, net6 := fmt.Sprintf("192.0.2.%d", 4*i), fmt.Sprintf("2001:db8:%d::", i)
+		if h == n.lan {
+			net4, net6 = "10.1.0.0", "fd00:1::"
+		}
+		self4, self6 := netip.MustParseAddr(net4).Next(), netip.MustParseAddr(net6).Next()
+		ip(t, fmt.Sprintf(`
+			link add wan%[1]d type veth peer name eth0 netns %[2]s
+			addr add %[3]s/30 dev wan%[1]d
+			-6 addr add %[4]s/64 dev wan%[1]d nodad
+			link set wan%[1]d up`, i, h.netns, self4, self6))
+		h.do(func() {
+			ip(t, fmt.Sprintf(`
+				addr add %s/30 dev eth0
+				-6 addr add %s/64 dev eth0 nodad
+				link set eth0 up
+				route add default via %s
+				-6 route add default via %s`, self4.Next(), self6.Next(), self4, self6))
+		})
+	}
+
+	// Without a default route, tailscaled reconnects at any change.
+	ip(t, "route add default via 192.0.2.2\n -6 route add default via 2001:db8:0::2")
+
+	derp := runDERP(t)
+	n.main, n.work = newTestTailnet(t, "main", derp), newTestTailnet(t, "work", derp)
+	n.slot0 = startDaemon(t, onThisHost, "slot0", "--port=0", "/run/tailscale/tailscaled.sock")
+	n.slot1 = startDaemon(t, onThisHost, "slot1", "--port=0 --slot=1", "/run/tailscale-1/tailscaled.sock")
+	n.mainPeer = startDaemon(t, n.mainHost.do, "mainpeer", "--port=0 --statedir=/var/lib/mainpeer --socket=/run/mainpeer.sock", "/run/mainpeer.sock")
+	n.workPeer = startDaemon(t, n.workHost.do, "workpeer", "--port=0 --statedir=/var/lib/workpeer --socket=/run/workpeer.sock", "/run/workpeer.sock")
+	// A test control server gives out addresses in order.
+	n.slot0.login(t, n.main, nil)
+	n.slot1.login(t, n.work, nil)
+	n.mainPeer.login(t, n.main, nil)
+	n.workPeer.login(t, n.work, nil)
+	n.self4, n.self6 = n.slot0.addrs(t)
+	n.peer4, n.peer6 = n.mainPeer.addrs(t)
+	if self4, self6 := n.slot1.addrs(t); self4 != n.self4 || self6 != n.self6 {
+		t.Fatalf("this host is %v and %v in one tailnet, and %v and %v in the other; the test needs the same", n.self4, n.self6, self4, self6)
+	}
+	n.hits = newWhoServers(t, map[string]*otherHost{"main": n.mainHost, "work": n.workHost, "lan": n.lan, "host": nil})
+	return n
+}
+
+// addrs returns the daemon's addresses in its tailnet.
+func (d *testDaemon) addrs(t *testing.T) (ip4, ip6 netip.Addr) {
+	t.Helper()
+	st, err := d.StatusWithoutPeers(t.Context())
+	if err != nil || len(st.TailscaleIPs) != 2 {
+		t.Fatalf("%s: status %+v, %v", d.name, st, err)
+	}
+	return st.TailscaleIPs[0], st.TailscaleIPs[1]
+}
+
+// ask is like the function, but tailscaled makes the connection, as it does for its
+// own ones.
+func (d *testDaemon) ask(t *testing.T, network string, dst netip.Addr, timeout time.Duration) (string, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
+	defer cancel()
+	c, err := d.UserDial(ctx, network, dst.String(), whoPort)
+	if err != nil {
+		return "", err
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(timeout))
+	if network == "udp" {
+		c.Write([]byte("who?"))
+	}
+	buf := make([]byte, 100)
+	size, err := c.Read(buf)
+	return string(buf[:size]), err
+}
+
+// TestSlotDaemons runs tailscaled for two tailnets on one host.
+func TestSlotDaemons(t *testing.T) {
+	if !onPrivateHost(t) {
+		return
+	}
+	n := newDaemonNet(t)
+	host := tsaddr.Slot(1).ToHost
+	for _, tt := range []struct {
+		peer, self netip.Addr
+	}{{n.peer4, n.self4}, {n.peer6, n.self6}} {
+		for _, network := range []string{"tcp", "udp"} {
+			for dst, want := range map[netip.Addr]string{tt.peer: "main ", host(tt.peer): "work "} {
+				if got, err := ask(t, nil, network, dst, 5*time.Second); got != want+tt.self.String() {
+					t.Errorf("%s to %v: got %q, %v; want %q", network, dst, got, err, want+tt.self.String())
+				}
+			}
+			// Tailscaled's own connections.
+			for _, dst := range []netip.Addr{tt.peer, host(tt.peer)} {
+				if got, err := n.slot1.ask(t, network, dst, 5*time.Second); got != "work "+tt.self.String() {
+					t.Errorf("slot 1's %s to %v: got %q, %v; want %q", network, dst, got, err, "work "+tt.self.String())
+				}
+			}
+			if got, err := n.slot0.ask(t, network, tt.peer, 5*time.Second); got != "main "+tt.self.String() {
+				t.Errorf("slot 0's %s to %v: got %q, %v; want %q", network, tt.peer, got, err, "main "+tt.self.String())
+			}
+			// The work tailnet's peer can't start a connection.
+			before := n.hits["host"].Load()
+			if got, err := ask(t, n.workHost, network, tt.self, 300*time.Millisecond); err == nil || n.hits["host"].Load() != before {
+				t.Errorf("%s from the work tailnet got through: %q", network, got)
+			}
+			if got, err := ask(t, n.mainHost, network, tt.self, 5*time.Second); err != nil {
+				t.Errorf("%s from the main tailnet: %q, %v", network, got, err)
+			}
+		}
+	}
+
+	// Addresses on the LAN are not the work tailnet's business, and the other
+	// way around.
+	for _, dst := range []string{"10.1.0.2", "fd00:1::2", "127.0.0.1", "::1"} {
+		for _, network := range []string{"tcp", "udp"} {
+			before := n.hits["lan"].Load() + n.hits["host"].Load()
+			got, err := n.slot1.ask(t, network, netip.MustParseAddr(dst), time.Second)
+			if err == nil || n.hits["lan"].Load()+n.hits["host"].Load() != before {
+				t.Errorf("slot 1's %s to %s got through: %q", network, dst, got)
+			}
+		}
+	}
+
+	// An address in the tailnet doesn't lead to the services that listen on this
+	// host, even for tailscaled itself.
+	for _, dst := range []netip.Addr{n.self4, n.self6, host(n.self4), host(n.self6)} {
+		for _, network := range []string{"tcp", "udp"} {
+			before := n.hits["host"].Load()
+			got, err := n.slot1.ask(t, network, dst, time.Second)
+			if err == nil || n.hits["host"].Load() != before {
+				t.Errorf("slot 1's %s to its own address %s got through: %q", network, dst, got)
+			}
+		}
+	}
+
+	// But "tailscale serve" and Tailscale SSH work.
+	const servePort, sshPort = 7010, 22
+	if err := n.slot1.SetServeConfig(t.Context(), &ipn.ServeConfig{
+		TCP: map[uint16]*ipn.TCPPortHandler{servePort: {TCPForward: fmt.Sprintf("127.0.0.1:%d", whoPort)}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	n.work.control.SetSSHPolicy(new(tailcfg.SSHPolicy))
+	if err := tstest.WaitFor(5*time.Second, func() error { // until the slot has the policy
+		_, err := n.slot1.EditPrefs(t.Context(), &ipn.MaskedPrefs{Prefs: ipn.Prefs{RunSSH: true}, RunSSHSet: true})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, dst := range []netip.Addr{n.self4, n.self6} {
+		for port, want := range map[uint16]string{servePort: "host 127.0.0.1", sshPort: "SSH-2.0-Tailscale"} {
+			if err := tstest.WaitFor(5*time.Second, func() error {
+				var c net.Conn
+				var err error
+				n.workHost.do(func() { c, err = net.DialTimeout("tcp", netip.AddrPortFrom(dst, port).String(), time.Second) })
+				if err != nil {
+					return err
+				}
+				defer c.Close()
+				c.SetDeadline(time.Now().Add(time.Second))
+				buf := make([]byte, 100)
+				size, err := c.Read(buf)
+				if got := string(buf[:size]); !strings.HasPrefix(got, want) {
+					return fmt.Errorf("got %q, %w; want %q", got, err, want)
+				}
+				return nil
+			}); err != nil {
+				t.Errorf("from the work tailnet to port %d: %v", port, err)
+			}
+		}
+	}
 }

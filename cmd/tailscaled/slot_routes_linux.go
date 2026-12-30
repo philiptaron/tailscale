@@ -48,10 +48,8 @@ func whyRefuseRoute(p netip.Prefix) string {
 	overlaps := func(o netip.Prefix) bool { return o.Overlaps(p) }
 	within := func(o netip.Prefix) bool { return contains(o, p) }
 	maxPublic := 24
-	isPublic := p.Addr().IsGlobalUnicast() && !netip.MustParsePrefix("0.0.0.0/8").Contains(p.Addr())
 	if p.Addr().Is6() {
 		maxPublic = 48
-		isPublic = netip.MustParsePrefix("2000::/3").Contains(p.Addr())
 	}
 	switch {
 	case p.Addr().Is4In6():
@@ -62,7 +60,7 @@ func whyRefuseRoute(p netip.Prefix) string {
 		return "it overlaps the addresses of tailnets"
 	case slices.ContainsFunc(privateNetworks, within):
 		return ""
-	case !isPublic:
+	case !isPublic(p.Addr()):
 		return "it is neither a private nor a public network"
 	case p.Bits() < maxPublic:
 		return "it is too large for a public network"
