@@ -755,7 +755,7 @@ var HookPeerAPIDNSResponse feature.Hooks[func(PeerAPIHandler, *http.Request, *Pe
 // [tailscale.com/net/dns/resolver.Resolver.HandlePeerDNSQuery], so it is not
 // quite the same as a [DNSNameFilter].
 func (h *peerAPIHandler) isPeerAPIDNSAllowed(r *http.Request) (sourceAllowed bool, nameAllowed func(string) bool) {
-	if !buildfeatures.HasDNS {
+	if !buildfeatures.HasDNS || RefusePeerAPIDNS {
 		return false, nil
 	}
 	if h.IsSelfUntagged() {

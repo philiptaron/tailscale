@@ -16,6 +16,7 @@ import (
 	"github.com/tailscale/wireguard-go/tun"
 	"tailscale.com/feature"
 	"tailscale.com/health"
+	"tailscale.com/ipn/ipnlocal"
 	"tailscale.com/net/dns"
 	"tailscale.com/net/netmon"
 	"tailscale.com/net/tsaddr"
@@ -107,6 +108,7 @@ func useSlot(s tsaddr.Slot) error {
 		return err
 	}
 	restrictControlServer()
+	ipnlocal.RefusePeerAPIDNS = true
 
 	// logpolicy keeps the ID under which tailscaled logs in systemd's state
 	// directory. Without systemd, it would use slot 0's directory and so
