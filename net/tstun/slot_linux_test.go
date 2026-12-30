@@ -144,7 +144,9 @@ func firstFragment(src, dst netip.Addr) []byte {
 }
 
 const (
+	tcpFIN = 1
 	tcpSYN = 2
+	tcpRST = 4
 	tcpACK = 16
 )
 
@@ -554,6 +556,62 @@ func TestSlotDeviceDrops(t *testing.T) {
 			payload[0] = typ
 			checkPackets(t, fmt.Sprintf("ICMP type %d", typ), fromHost(t, d, 0, ipPacket(a.icmp, a.selfOnHost, a.peerOnHost, payload)))
 			checkPackets(t, fmt.Sprintf("ICMP type %d from the tailnet", typ), fromTailnet(t, d, 0, ipPacket(a.icmp, a.peer, a.self, payload)))
+		}
+	})
+}
+
+// TestSlotDeviceReplies checks that the tailnet can't open connections.
+func TestSlotDeviceReplies(t *testing.T) {
+	forSlotAddrs(t, func(t *testing.T, a slotAddrs) {
+		d, _ := newTestSlotDevice(t)
+		in := func(proto ipproto.Proto, src netip.Addr, payload []byte) bool {
+			t.Helper()
+			return len(fromTailnet(t, d, 0, ipPacket(proto, src, a.self, payload))) > 0
+		}
+		// The first segment of a connection has a SYN and no ACK. All others have
+		// an ACK or a RST.
+		for flags := range byte(64) {
+			want := flags&tcpACK != 0 || flags&(tcpSYN|tcpRST) == tcpRST
+			if got := in(ipproto.TCP, a.peer, tcpSegment(1000, 22, flags, "")); got != want {
+				t.Errorf("a TCP segment from the tailnet with flags %06b passed: %v; want %v", flags, got, want)
+			}
+		}
+		if in(a.icmp, a.peer, a.echo(false)) {
+			t.Error("a ping from the tailnet passed")
+		}
+		for proto, segment := range map[ipproto.Proto]func(src, dst uint16) []byte{
+			ipproto.UDP:  func(src, dst uint16) []byte { return udpDatagram(src, dst, "hello") },
+			ipproto.SCTP: sctpChunk,
+		} {
+			if in(proto, a.peer, segment(9, 1000)) {
+				t.Errorf("%v from the tailnet passed", proto)
+			}
+			fromHost(t, d, 0, ipPacket(proto, a.selfOnHost, a.peerOnHost, segment(1000, 9)))
+			if !in(proto, a.peer, segment(9, 1000)) {
+				t.Errorf("a reply by %v was dropped", proto)
+			}
+			for what, passed := range map[string]bool{
+				"another port of the peer": in(proto, a.peer, segment(10, 1000)),
+				"another port of the host": in(proto, a.peer, segment(9, 1001)),
+				"another peer":             in(proto, a.subnet, segment(9, 1000)),
+			} {
+				if passed {
+					t.Errorf("%v passed with %s", proto, what)
+				}
+			}
+
+			// What the host may not send doesn't allow a reply either.
+			fromHost(t, d, 0, ipPacket(proto, a.stranger, a.peerOnHost, segment(2000, 9)))
+			fromHost(t, d, 0, ipPacket(proto, a.selfOnHost, a.slot0, segment(2000, 9)))
+			if in(proto, a.peer, segment(9, 2000)) {
+				t.Errorf("%v passed as a reply to a packet that was dropped", proto)
+			}
+		}
+
+		// New rules keep the flows.
+		d.SetAddrs(slotTestAddrs[0].self, slotTestAddrs[1].self)
+		if !in(ipproto.UDP, a.peer, udpDatagram(9, 1000, "hello")) {
+			t.Error("a reply was dropped after setting the same addresses again")
 		}
 	})
 }

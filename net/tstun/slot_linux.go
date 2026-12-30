@@ -12,10 +12,12 @@ import (
 	"time"
 
 	"github.com/tailscale/wireguard-go/tun"
+	"go4.org/netipx"
 	"tailscale.com/net/packet"
 	"tailscale.com/net/tsaddr"
 	"tailscale.com/types/ipproto"
 	"tailscale.com/types/logger"
+	"tailscale.com/wgengine/filter"
 )
 
 // SlotDevice is the network device of an extra slot, on a host that has joined
@@ -23,8 +25,11 @@ import (
 // slot, and tailscaled sees it under Tailscale's own. The device translates
 // between them. See [tsaddr.Slot].
 //
-// It also keeps the host and the tailnet apart. Only packets from and to the
-// host's own address in the slot pass.
+// It also keeps the host and the tailnet apart. Only packets from the host's own
+// address in the slot pass, and replies to them. A peer can't open a connection,
+// but if a TCP segment claims to belong to one, whether that is so is left to the
+// kernel. The policies of the tailnet and the firewall of the host have no say in
+// any of this.
 type SlotDevice struct {
 	tun.Device
 	slot    tsaddr.Slot
@@ -37,6 +42,7 @@ type SlotDevice struct {
 // slotSelf is what a SlotDevice knows about this host.
 type slotSelf struct {
 	ip4, ip6 netip.Addr // in the tailnet; either can be invalid
+	replies  *filter.Filter
 }
 
 // NewSlotDevice returns dev as an extra slot uses it. Nothing passes before a
@@ -57,7 +63,25 @@ func NewSlotDevice(logf logger.Logf, s tsaddr.Slot, dev tun.Device) *SlotDevice 
 // SetAddrs sets this host's own addresses in the tailnet. Without a valid
 // address, no packets of that IP version pass.
 func (d *SlotDevice) SetAddrs(ip4, ip6 netip.Addr) {
-	d.self.Store(&slotSelf{ip4, ip6})
+	var own netipx.IPSetBuilder
+	for _, ip := range []netip.Addr{ip4, ip6} {
+		if ip.IsValid() {
+			own.Add(ip)
+		}
+	}
+	ownSet, err := own.IPSet()
+	if err != nil {
+		panic(err) // can't happen for single addresses
+	}
+	var old *filter.Filter
+	if self := d.self.Load(); self != nil {
+		old = self.replies
+	}
+	d.self.Store(&slotSelf{
+		ip4:     ip4,
+		ip6:     ip6,
+		replies: filter.NewShieldsUpFilter(ownSet, &netipx.IPSet{}, old, d.logf),
+	})
 }
 
 // addr returns this host's own address for an IP version, or an invalid one.
@@ -145,14 +169,15 @@ func (d *SlotDevice) DisableTCPGRO() {
 	}
 }
 
-// toTailnet translates a packet from the host. It returns false for packets that
-// mustn't pass.
+// toTailnet translates a packet from the host, and remembers that it can get a
+// reply. It returns false for packets that mustn't pass.
 func (d *SlotDevice) toTailnet(p *packet.Parsed) bool {
 	src, dst := p.Src.Addr(), p.Dst.Addr()
 	if dst.IsMulticast() || dst.IsLinkLocalUnicast() {
 		return false // The kernel sends these on any interface.
 	}
-	own := d.self.Load().addr(p.IPVersion)
+	self := d.self.Load()
+	own := self.addr(p.IPVersion)
 	if !own.IsValid() {
 		d.logf("dropped %v: the slot has no IPv%d address yet", p, p.IPVersion)
 		return false
@@ -172,14 +197,19 @@ func (d *SlotDevice) toTailnet(p *packet.Parsed) bool {
 		d.logf("dropped %v: unsupported protocol", p)
 		return false
 	}
-	return setAddrs(p, own, peer)
+	if !setAddrs(p, own, peer) {
+		return false
+	}
+	resp, _ := self.replies.RunOut(p, 0)
+	return resp == filter.Accept
 }
 
 // toHost translates a packet from the tailnet. It returns false for packets that
 // mustn't pass.
 func (d *SlotDevice) toHost(p *packet.Parsed) bool {
 	src, dst := p.Src.Addr(), p.Dst.Addr()
-	own := d.self.Load().addr(p.IPVersion)
+	self := d.self.Load()
+	own := self.addr(p.IPVersion)
 	if !own.IsValid() {
 		d.logf("dropped %v: the slot has no IPv%d address yet", p, p.IPVersion)
 		return false
@@ -195,6 +225,17 @@ func (d *SlotDevice) toHost(p *packet.Parsed) bool {
 	}
 	if !canTranslate(p) {
 		d.logf("dropped %v: unsupported protocol", p)
+		return false
+	}
+	if self.replies.RunIn(p, 0) != filter.Accept {
+		d.logf("dropped %v: not a reply", p)
+		return false
+	}
+	if p.IPProto == ipproto.TCP && p.TCPFlags&(packet.TCPAck|packet.TCPRst) == 0 {
+		// After the first segment of a connection, all others have an ACK or
+		// a reset. The kernel's answer to one without would tell a peer
+		// whether the port is open.
+		d.logf("dropped %v: not part of a connection", p)
 		return false
 	}
 	return setAddrs(p, peer, d.slot.ToHost(own))
