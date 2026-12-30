@@ -414,20 +414,30 @@ func TestSlotDNSAnswers(t *testing.T) {
 			}
 
 			// What tailscaled itself knows.
-			run("self.work.ts.net", dnsmessage.TypeA, func(t *testing.T, q []byte) {
-				if got := unpackDNS(t, query(t, network, q)); addrsIn(got) != "" || got.RCode != dnsmessage.RCodeSuccess {
+			own := func(name string, typ dnsmessage.Type, check func(t *testing.T, got dnsmessage.Message)) {
+				run(name, typ, func(t *testing.T, q []byte) {
+					got := unpackDNS(t, query(t, network, q))
+					check(t, got)
+					hasEDNS := len(got.Additionals) > 0 && got.Additionals[0].Header.Type == dnsmessage.TypeOPT
+					if hasEDNS != (edns == "edns") || len(got.Additionals) > 1 {
+						t.Errorf("additional records are %+v", got.Additionals)
+					}
+				})
+			}
+			own("self.work.ts.net", dnsmessage.TypeA, func(t *testing.T, got dnsmessage.Message) {
+				if addrsIn(got) != "" || got.RCode != dnsmessage.RCodeSuccess {
 					t.Errorf("answer is %+v; want one without records", got)
 				}
 			})
 			for ip, typ := range map[string]dnsmessage.Type{"240.0.0.5": dnsmessage.TypeA, "fd7a:115c:a201::5": dnsmessage.TypeAAAA} {
-				run("peer.work.ts.net", typ, func(t *testing.T, q []byte) {
-					if got := addrsIn(unpackDNS(t, query(t, network, q))); got != ip {
-						t.Errorf("address is %s; want %s", got, ip)
+				own("peer.work.ts.net", typ, func(t *testing.T, got dnsmessage.Message) {
+					if addrs := addrsIn(got); addrs != ip {
+						t.Errorf("address is %s; want %s", addrs, ip)
 					}
 				})
-				run(strings.TrimSuffix(reverseName(netip.MustParseAddr(ip)), "."), dnsmessage.TypePTR, func(t *testing.T, q []byte) {
-					got := unpackDNS(t, query(t, network, q))
-					if len(got.Answers) != 1 || got.Answers[0].Header.Name != got.Questions[0].Name || got.Questions[0].Name.String() != reverseName(netip.MustParseAddr(ip)) || got.ID != 1234 {
+				reverse := reverseName(netip.MustParseAddr(ip))
+				own(strings.TrimSuffix(reverse, "."), dnsmessage.TypePTR, func(t *testing.T, got dnsmessage.Message) {
+					if len(got.Answers) != 1 || got.Answers[0].Header.Name != got.Questions[0].Name || got.Questions[0].Name.String() != reverse || got.ID != 1234 {
 						t.Fatalf("answer is %+v", got)
 					}
 					if name := got.Answers[0].Body.(*dnsmessage.PTRResource).PTR.String(); name != "peer.work.ts.net." {
@@ -435,10 +445,14 @@ func TestSlotDNSAnswers(t *testing.T) {
 					}
 				})
 			}
+			unknown := map[string]dnsmessage.Type{"none.work.ts.net": dnsmessage.TypeA}
 			for _, ip := range []string{"240.0.0.9", "fd7a:115c:a201::9"} {
-				run(strings.TrimSuffix(reverseName(netip.MustParseAddr(ip)), "."), dnsmessage.TypePTR, func(t *testing.T, q []byte) {
-					if got := unpackDNS(t, query(t, network, q)); got.RCode != dnsmessage.RCodeNameError {
-						t.Errorf("answer is %+v; want that there's no name", got)
+				unknown[strings.TrimSuffix(reverseName(netip.MustParseAddr(ip)), ".")] = dnsmessage.TypePTR
+			}
+			for name, typ := range unknown {
+				own(name, typ, func(t *testing.T, got dnsmessage.Message) {
+					if got.RCode != dnsmessage.RCodeNameError {
+						t.Errorf("answer is %+v; want that there's no such name", got)
 					}
 				})
 			}
@@ -469,6 +483,68 @@ func TestSlotDNSWhyRefuseAddr(t *testing.T) {
 			t.Errorf("%s: %q; want %q", ip, got, want)
 		}
 	}
+}
+
+// TestSlotDNSNoAnswer checks that a DNS server that doesn't answer only holds up
+// lookups that go there, and not for long.
+func TestSlotDNSNoAnswer(t *testing.T) {
+	if !onPrivateHost(t) {
+		return
+	}
+	work := func(network string, q []byte) []byte {
+		m := unpackDNS(t, q)
+		switch name := m.Questions[0].Name.String(); {
+		case strings.HasPrefix(name, "dead"):
+			return nil
+		case strings.HasPrefix(name, "garbage"):
+			m.Response = true
+			b := packDNS(t, m)
+			binary.BigEndian.PutUint16(b[6:], 7) // answers that aren't there
+			return b
+		}
+		return packDNS(t, dnsmessage.Message{Header: dnsmessage.Header{ID: m.ID, Response: true}, Questions: m.Questions})
+	}
+	m := newTestSlotDNSManager(t, work, work)
+	query := func(t *testing.T, network, name string, edns bool) (dnsmessage.Message, time.Duration) {
+		start := time.Now()
+		a, err := m.Query(context.Background(), dnsQuery(t, name, dnsmessage.TypeA, edns), network, netip.MustParseAddrPort("127.0.0.1:1234"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return unpackDNS(t, a), time.Since(start)
+	}
+	for _, network := range []string{"udp", "tcp"} {
+		for _, edns := range []bool{true, false} {
+			for name, minTime := range map[string]time.Duration{"dead": 3 * time.Second, "garbage": 0} {
+				t.Run(fmt.Sprintf("%s-%s-edns=%v", name, network, edns), func(t *testing.T) {
+					t.Parallel()
+					a, took := query(t, network, name+".corp.example", edns)
+					if took < minTime || took > minTime+1500*time.Millisecond {
+						t.Errorf("took %v", took)
+					}
+					if a.RCode != dnsmessage.RCodeServerFailure || a.ID != 1234 || len(a.Questions) != 1 || !a.Response || len(a.Answers) > 0 {
+						t.Errorf("answer is %+v; want a failure", a)
+					}
+					if !edns {
+						if len(a.Additionals) > 0 {
+							t.Errorf("the answer has EDNS")
+						}
+					} else if o := a.Additionals[0].Body.(*dnsmessage.OPTResource).Options; len(o) != 1 || o[0].Code != 15 || !bytes.HasPrefix(o[0].Data, []byte{0, 23}) {
+						t.Errorf("EDNS options are %+v; want the reason", o)
+					}
+				})
+			}
+		}
+	}
+	t.Run("others", func(t *testing.T) {
+		t.Parallel()
+		time.Sleep(time.Second) // while the rest wait
+		for name, want := range map[string]dnsmessage.RCode{"live.corp.example": dnsmessage.RCodeSuccess, "live.main.example": dnsmessage.RCodeRefused} {
+			if a, took := query(t, "udp", name, true); took > 500*time.Millisecond || a.RCode != want {
+				t.Errorf("%s: %v after %v", name, a.RCode, took)
+			}
+		}
+	})
 }
 
 // TestSlotDNSAnswerGrows checks that an answer that gets longer still fits, or
