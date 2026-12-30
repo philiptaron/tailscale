@@ -15,9 +15,7 @@ import (
 
 	"github.com/tailscale/wireguard-go/tun"
 	"tailscale.com/feature"
-	"tailscale.com/health"
 	"tailscale.com/ipn/ipnlocal"
-	"tailscale.com/net/dns"
 	"tailscale.com/net/netmon"
 	"tailscale.com/net/tsaddr"
 	"tailscale.com/net/tstun"
@@ -83,7 +81,7 @@ func useSlot(s tsaddr.Slot) error {
 		if err != nil {
 			return nil, err
 		}
-		d.logf, d.health, d.routes = opts.Logf, opts.Health, r
+		d.health, d.routes = opts.Health, r
 		return r, nil
 	})
 	// tailscaled has checked that no other one uses the interface.
@@ -91,9 +89,6 @@ func useSlot(s tsaddr.Slot) error {
 		if err := removeSlotPolicy(s); err != nil {
 			logf("cleanup of slot %d: %v", s, err)
 		}
-	})
-	dns.HookSlotOSConfigurator.Set(func(logger.Logf, *health.Tracker, string) (dns.OSConfigurator, error) {
-		return dns.NewNoopManager()
 	})
 	if args.cleanUp {
 		return nil

@@ -6,8 +6,11 @@
 package main
 
 import (
+	"cmp"
+	"errors"
 	"fmt"
 	"maps"
+	"net"
 	"net/netip"
 	"regexp"
 	"slices"
@@ -42,6 +45,8 @@ type slotDNS struct {
 	}
 
 	mu       sync.Mutex
+	manager  *dns.Manager      // set when the backend starts
+	links    []dns.LinkDomain  // what other interfaces have
 	own      dnsname.FQDN      // the tailnet's domain, or empty if there is none
 	accepted []dnsname.FQDN    // sorted
 	refused  map[string]string // and why
@@ -51,9 +56,47 @@ type slotDNS struct {
 func useSlotDNS(d *slotDNS) {
 	dns.HookSlotConfig.Set(d.filterConfig)
 	dns.HookSlotQuery.Set(d.answerQuery)
-	ipnext.RegisterExtension("slot", func(logger.Logf, ipnext.SafeBackend) (ipnext.Extension, error) {
+	dns.HookSlotOSConfigurator.Set(func(logf logger.Logf, ht *health.Tracker, ifName string) (dns.OSConfigurator, error) {
+		d.logf = logf
+		if _, err := net.InterfaceByName(ifName); err != nil {
+			// tailscaled is about to clean up after an earlier one. The settings
+			// went away with the interface.
+			return dns.NewNoopManager()
+		}
+		return dns.NewSlotConfigurator(dns.SlotConfiguratorOpts{
+			Logf:          logf,
+			Health:        ht,
+			Slot:          d.slot,
+			Interface:     ifName,
+			OnLinkDomains: d.setLinks,
+		})
+	})
+	ipnext.RegisterExtension("slot", func(_ logger.Logf, b ipnext.SafeBackend) (ipnext.Extension, error) {
+		if m, ok := b.Sys().DNSManager.GetOK(); ok {
+			d.setManager(m)
+		}
 		return slotExtension{d}, nil
 	})
+}
+
+func (d *slotDNS) setManager(m *dns.Manager) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.manager = m
+}
+
+// setLinks tells d which domains the host's other interfaces have.
+func (d *slotDNS) setLinks(links []dns.LinkDomain) {
+	d.mu.Lock()
+	d.links = links
+	m := d.manager
+	d.mu.Unlock()
+	if m == nil {
+		return
+	}
+	if err := m.RecompileDNSConfig(); err != nil && !errors.Is(err, dns.ErrNoDNSConfig) {
+		d.logf("changing DNS domains: %v", err)
+	}
 }
 
 // slotExtension is the part of a slot's backend that follows the tailnet's domain.
@@ -146,7 +189,7 @@ func (d *slotDNS) filterConfig(cfg dns.Config) dns.Config {
 			why = "there are too many"
 		}
 		if why != "" {
-			refused[name.WithoutTrailingDot()] = why
+			refused[cmp.Or(name.WithoutTrailingDot(), ".")] = why
 			continue
 		}
 		ret.Routes[name] = servers
@@ -214,6 +257,23 @@ func (d *slotDNS) whyRefuseDomain(name dnsname.FQDN) string {
 		return "it is a top-level domain"
 	case name == tsNet || tsNet.Contains(name) && name != d.own:
 		return "it isn't the tailnet's own domain"
+	}
+	for _, link := range d.links {
+		if link.Domain == "." || !link.Domain.Contains(name) || link.Domain == tsNet && name == d.own {
+			continue
+		}
+		// systemd-resolved would ask both and take the first answer, or only the
+		// slot if its domain is the longer one.
+		has := " has " + link.Domain.WithoutTrailingDot()
+		s, ok := tsaddr.SlotOfInterface(link.Interface)
+		switch {
+		case !ok:
+			return "this host" + has
+		case s == 0:
+			return "the main tailnet" + has
+		case s < d.slot:
+			return fmt.Sprintf("slot %d%s", s, has)
+		}
 	}
 	return ""
 }

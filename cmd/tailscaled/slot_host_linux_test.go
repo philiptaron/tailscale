@@ -19,8 +19,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// ipCommand is the path of the ip command, set by onPrivateHost.
-var ipCommand string
+// hostCommands are the paths of programs that tests use on a private host, by
+// name. onPrivateHost sets it.
+var hostCommands = map[string]string{}
 
 // onPrivateHost reports whether the test runs as root on what looks like a host
 // of its own. That has its own network stack and empty /etc, /run and /var/lib,
@@ -55,13 +56,31 @@ func onPrivateHost(t *testing.T) bool {
 		return false
 	}
 
-	// Find the command first. It may be reached through /run.
-	path, err := exec.LookPath("ip")
-	if err != nil {
-		t.Skip("needs the ip command")
+	// Find the commands first. They may be reached through /run.
+	for name, places := range map[string][]string{
+		"ip":          {"ip"},
+		"getent":      {"getent"},
+		"dbus-daemon": {"dbus-daemon"},
+		"systemd-resolved": {
+			os.Getenv("TS_TEST_SYSTEMD_RESOLVED"), // to test another version
+			"/usr/lib/systemd/systemd-resolved",
+			"/lib/systemd/systemd-resolved",
+			"/run/current-system/systemd/lib/systemd/systemd-resolved", // NixOS
+		},
+	} {
+		for _, place := range places {
+			path, err := exec.LookPath(place)
+			if err != nil {
+				continue
+			}
+			if hostCommands[name], err = filepath.EvalSymlinks(path); err != nil {
+				t.Fatal(err)
+			}
+			break
+		}
 	}
-	if ipCommand, err = filepath.EvalSymlinks(path); err != nil {
-		t.Fatal(err)
+	if hostCommands["ip"] == "" {
+		t.Skip("needs the ip command")
 	}
 	// The real host may run Tailscale too, and the test may run as its root.
 	if err := unix.MountSetattr(unix.AT_FDCWD, "/", unix.AT_RECURSIVE, &unix.MountAttr{Attr_set: unix.MOUNT_ATTR_RDONLY}); err != nil {
@@ -147,11 +166,13 @@ func (h *otherHost) do(f func()) {
 		if err := unix.Setns(fd, unix.CLONE_NEWNET); err != nil {
 			h.t.Fatal(err)
 		}
-		// Making a TUN device looks at what is in /sys.
-		if err := unix.Unshare(unix.CLONE_NEWNS); err != nil {
-			h.t.Fatal(err)
-		}
-		if err := unix.Mount("sysfs", "/sys", "sysfs", 0, ""); err != nil {
+		// Making a TUN device looks at what is in /sys. And tailscaled can
+		// change the DNS settings in /etc.
+		if err := errors.Join(
+			unix.Unshare(unix.CLONE_NEWNS),
+			unix.Mount("sysfs", "/sys", "sysfs", 0, ""),
+			unix.Mount("tmpfs", "/etc", "tmpfs", 0, ""),
+		); err != nil {
 			h.t.Fatal(err)
 		}
 		f()
@@ -183,7 +204,7 @@ func ip(t *testing.T, lines string) string {
 	var ret strings.Builder
 	for line := range strings.Lines(lines) {
 		if args := strings.Fields(line); len(args) > 0 {
-			out, err := exec.Command(ipCommand, args...).CombinedOutput()
+			out, err := exec.Command(hostCommands["ip"], args...).CombinedOutput()
 			if err != nil {
 				t.Fatalf("ip %s: %v\n%s", strings.TrimSpace(line), err, out)
 			}

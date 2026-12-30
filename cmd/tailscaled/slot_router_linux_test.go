@@ -102,7 +102,7 @@ func slotPolicy(t *testing.T) string {
 				ret.WriteString(strings.Join(strings.Fields(line), " ") + "\n")
 			}
 		}
-		out, _ := exec.Command(ipCommand, family, "-N", "-d", "route", "show", "table", "4001").Output()
+		out, _ := exec.Command(hostCommands["ip"], family, "-N", "-d", "route", "show", "table", "4001").Output()
 		for line := range strings.Lines(string(out)) {
 			// The rest are defaults, which differ between versions.
 			line, _, _ = strings.Cut(strings.Join(strings.Fields(line), " "), " metric ")
