@@ -208,7 +208,7 @@ func (m *Manager) setLocked(cfg Config) error {
 		cfg.WriteToBufioWriter(w)
 	}))
 
-	rcfg, ocfg, err := m.compileConfig(cfg)
+	rcfg, ocfg, err := m.compileConfig(slotConfig(cfg))
 	if err != nil {
 		// On a compilation failure, set m.config set for later reuse by
 		// [Manager.RecompileDNSConfig] and return the error.

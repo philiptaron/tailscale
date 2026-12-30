@@ -79,8 +79,15 @@ func useSlot(s tsaddr.Slot) error {
 		}
 		return tstun.NewSlotDevice(logf, s, dev), devName, nil
 	}
+	d := &slotDNS{slot: s}
+	useSlotDNS(d)
 	router.HookNewSlotRouter.Set(func(opts router.NewOpts) (router.Router, error) {
-		return newSlotRouter(s, opts)
+		r, err := newSlotRouter(s, opts)
+		if err != nil {
+			return nil, err
+		}
+		d.logf, d.health, d.routes = opts.Logf, opts.Health, r
+		return r, nil
 	})
 	// tailscaled has checked that no other one uses the interface.
 	router.HookSlotCleanUp.Set(func(logf logger.Logf, _ *netmon.Monitor, _ string) {
