@@ -259,7 +259,17 @@ func (n *dnsNet) othersDNS(t *testing.T) string {
 	for _, name := range []string{"mainpeer.main.ts.net", "peer.main.example", "db.main.example", "db.lan.example", "db.elsewhere.example", "nx.elsewhere.example"} {
 		add(name, lookup(t, name, dnsmessage.TypeA)+" and "+lookup(t, name, dnsmessage.TypeAAAA)+" "+lookup(t, name, dnsmessage.TypeTXT))
 	}
-	for _, ip := range []netip.Addr{n.peer4, n.peer6, netip.MustParseAddr("10.7.0.80"), netip.MustParseAddr("10.1.0.2")} {
+	slot0 := ""
+	if _, err := net.InterfaceByName("tailscale0"); err == nil && busErr == nil {
+		slot0 = linkDNS(t, "tailscale0")
+	}
+	ips := []netip.Addr{n.peer4, n.peer6, netip.MustParseAddr("10.7.0.80")}
+	if !strings.Contains(slot0, "~.") {
+		// Otherwise systemd-resolved asks both the LAN and the main tailnet for
+		// this one, and takes the first answer.
+		ips = append(ips, netip.MustParseAddr("10.1.0.2"))
+	}
+	for _, ip := range ips {
 		add(ip.String(), reverseLookup(t, ip))
 	}
 	if busErr == nil {
@@ -268,9 +278,7 @@ func (n *dnsNet) othersDNS(t *testing.T) string {
 		}
 		add("global settings", linkDNS(t, ""))
 		add("the LAN's settings", linkDNS(t, "wan2"))
-		if _, err := net.InterfaceByName("tailscale0"); err == nil {
-			add("slot 0's settings", linkDNS(t, "tailscale0"))
-		}
+		add("slot 0's settings", slot0)
 	} else {
 		add("files", hostDNS(t))
 	}
