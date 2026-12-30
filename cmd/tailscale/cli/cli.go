@@ -147,6 +147,9 @@ func RunWithContext(ctx context.Context, args []string) (err error) {
 	})
 
 	rootCmd := newRootCmd()
+	if args, err = applySlot(rootCmd, args); err != nil {
+		return err
+	}
 	if err := rootCmd.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
