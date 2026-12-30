@@ -464,6 +464,51 @@ func TestRunInIPv6FirstFragment(t *testing.T) {
 	}
 }
 
+// TestRunInICMPWithoutRules checks that ICMP errors and echo replies get in
+// without a rule that allows their sender, and that other ICMP packets don't.
+func TestRunInICMPWithoutRules(t *testing.T) {
+	src4, dst4 := netip.MustParseAddr("100.64.0.2"), netip.MustParseAddr("100.64.0.1")
+	src6, dst6 := netip.MustParseAddr("fd7a:115c:a1e0::2"), netip.MustParseAddr("fd7a:115c:a1e0::1")
+	icmp4 := func(typ packet.ICMP4Type) packet.Header {
+		return packet.ICMP4Header{IP4Header: packet.IP4Header{Src: src4, Dst: dst4}, Type: typ}
+	}
+	icmp6 := func(typ packet.ICMP6Type) packet.Header {
+		return packet.ICMP6Header{IP6Header: packet.IP6Header{Src: src6, Dst: dst6}, Type: typ}
+	}
+	tests := []struct {
+		name string
+		hdr  packet.Header
+		want Response
+	}{
+		{"v4-echo-reply", icmp4(0), Accept},
+		{"v4-unreachable", icmp4(3), Accept},
+		{"v4-echo-request", icmp4(8), Drop},
+		{"v4-time-exceeded", icmp4(11), Accept},
+		{"v4-parameter-problem", icmp4(12), Accept},
+		{"v4-address-mask-reply", icmp4(18), Drop},
+
+		{"v6-unreachable", icmp6(1), Accept},
+		{"v6-packet-too-big", icmp6(2), Accept},
+		{"v6-time-exceeded", icmp6(3), Accept},
+		{"v6-parameter-problem", icmp6(4), Accept},
+		{"v6-echo-request", icmp6(128), Drop},
+		{"v6-echo-reply", icmp6(129), Accept},
+	}
+	var local netipx.IPSetBuilder
+	local.Add(dst4)
+	local.Add(dst6)
+	f := New(nil, nil, must.Get(local.IPSet()), &netipx.IPSet{}, nil, t.Logf)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var p packet.Parsed
+			p.Decode(packet.Generate(tt.hdr, make([]byte, 4)))
+			if got := f.RunIn(&p, 0); got != tt.want {
+				t.Errorf("RunIn() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestOmitDropLogging(t *testing.T) {
 	tests := []struct {
 		name string
