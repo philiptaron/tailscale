@@ -404,6 +404,9 @@ func TestSlotAddrsInCommands(t *testing.T) {
 			if want := toHost.Replace(tailnet); got != want {
 				t.Errorf("got:\n%s\nwant:\n%s", got, want)
 			}
+			if got2, reqs2 := run("1", cmd); got2 != got || reqs2 != reqs {
+				t.Errorf("with the tailnet's own addresses, got:\n%s%s\nwant:\n%s%s", got2, reqs2, got, reqs)
+			}
 			if reqs != wantReqs {
 				t.Errorf("tailscaled got requests:\n%s\nwant:\n%s", reqs, wantReqs)
 			}
@@ -439,6 +442,70 @@ func TestSlotDebug(t *testing.T) {
 		if got, want := strings.Contains(root.Subcommands[i].LongHelp, "--slot"), tt.slot == "1"; got != want {
 			t.Errorf("slot %s: the help of %q mentions slots: %v; want %v", tt.slot, tt.cmd, got, want)
 		}
+	}
+}
+
+func TestUseSlotAddrs(t *testing.T) {
+	restoreAfterSlot(t)
+	for _, tt := range []struct{ args, want string }{
+		{"", ""},
+		{"ip", "ip"},
+		{"IP --assert 100.64.0.5", "IP --assert 240.0.0.5"},
+		{"nc 100.64.0.5 22", "nc 240.0.0.5 22"},
+		{"nc FD7A:115C:A1E0:AB12::5 22", "nc fd7a:115c:a201:ab12::5 22"},
+		{"nc 240.0.0.5 22", "nc 240.0.0.5 22"},
+		{"nc 192.168.7.1 22", "nc 192.168.7.1 22"},
+		{"ssh", "ssh"},
+		{"ssh 100.64.0.5", "ssh 240.0.0.5"},
+		{"ssh me@fd7a:115c:a1e0::5 ping 100.64.0.6", "ssh me@fd7a:115c:a201::5 ping 100.64.0.6"},
+		{"file cp 100.64.0.5 100.64.0.6:", "file cp 100.64.0.5 240.0.0.6:"},
+		{"file cp x [fd7a:115c:a1e0::5]:", "file cp x [fd7a:115c:a201::5]:"},
+		{"file get 100.64.0.5", "file get 100.64.0.5"},
+		{"serve --tcp=80 tcp://100.64.0.5:80", "serve --tcp=80 tcp://100.64.0.5:80"},
+		{"--json-docs", "--json-docs"},
+	} {
+		args := strings.Fields(tt.args)
+		useSlotAddrs(newRootCmd(), 1, args)
+		if got := strings.Join(args, " "); got != tt.want {
+			t.Errorf("%q became %q; want %q", tt.args, got, tt.want)
+		}
+	}
+}
+
+// TestSlotRefusesMainAddrs checks what happens if a command has an address that the
+// user didn't type, and that belongs to the main tailnet on this host.
+func TestSlotRefusesMainAddrs(t *testing.T) {
+	restoreAfterSlot(t)
+	asked := 0
+	fakeTailscaled(t, func(w http.ResponseWriter, r *http.Request) {
+		asked++
+		io.WriteString(w, "{}")
+	})
+	useSlot(newRootCmd(), 3)
+	for _, tt := range []struct{ main, slot string }{
+		{"100.64.0.5", "240.128.0.5"},
+		{"fd7a:115c:a1e0::5", "fd7a:115c:a203::5"},
+	} {
+		for _, addr := range []string{tt.main, netip.AddrPortFrom(netip.MustParseAddr(tt.main), 80).String()} {
+			_, err := localClient.WhoIs(t.Context(), addr)
+			if want := addr + " is in the main tailnet on this host, not in slot 3"; err == nil || err.Error() != want {
+				t.Errorf("whois %s: the error is %v; want %s", addr, err, want)
+			}
+		}
+		_, err := localClient.Ping(t.Context(), netip.MustParseAddr(tt.main), tailcfg.PingDisco)
+		if want := tt.main + " is in the main tailnet on this host, not in slot 3"; err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("ping %s: the error is %v; want %s", tt.main, err, want)
+		}
+		if asked != 0 {
+			t.Errorf("tailscaled was asked about %s", tt.main)
+		}
+
+		_, err1 := localClient.WhoIs(t.Context(), tt.slot)
+		_, err2 := localClient.Ping(t.Context(), netip.MustParseAddr(tt.slot), tailcfg.PingDisco)
+		if err1 != nil || err2 != nil || asked != 2 {
+			t.Errorf("whois and ping %s: %v, %v, %d requests; want 2", tt.slot, err1, err2, asked)
+		}
+		asked = 0
 	}
 }
 

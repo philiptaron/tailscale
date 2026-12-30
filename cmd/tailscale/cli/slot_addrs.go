@@ -24,13 +24,25 @@ import (
 // On this host, those lead to the main tailnet. So commands talk to it through
 // slotTransport, which makes them see the addresses that work here.
 
-// useSlotAddrs prepares for the addresses in the command line args.
-func useSlotAddrs(root *ffcli.Command, args []string) {
+// useSlotAddrs prepares for the addresses in the command line args. It changes
+// those that the tailnet uses, which is how the admin console and other devices
+// show them. With --slot, they can't mean anything else.
+func useSlotAddrs(root *ffcli.Command, slot tsaddr.Slot, args []string) {
 	i := slices.IndexFunc(args, func(arg string) bool { return !strings.HasPrefix(arg, "-") })
 	if i < 0 {
 		return
 	}
-	switch name := strings.ToLower(args[i]); name {
+	name, args := strings.ToLower(args[i]), args[i+1:]
+	var devices []string // the part of args that has devices, not files or commands
+	switch name {
+	case "ip", "nc", "ping", "whois":
+		devices = args
+	case "ssh":
+		devices = args[:min(1, len(args))] // The rest is for the other device.
+	case "file":
+		if len(args) > 0 && strings.HasSuffix(args[len(args)-1], ":") {
+			devices = args[len(args)-1:]
+		}
 	case "debug":
 		// Its commands are about what tailscaled itself sees.
 		localClient.Transport = nil
@@ -39,6 +51,9 @@ func useSlotAddrs(root *ffcli.Command, args []string) {
 				c.LongHelp += "\n\nWith --slot, it uses the addresses that the slot's tailnet does. On this host, those lead to the main tailnet."
 			}
 		}
+	}
+	for i := range devices {
+		devices[i] = mapAddrs(devices[i], slot.ToHost)
 	}
 }
 
@@ -85,8 +100,13 @@ func (t slotTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	case "ping", "whois":
 		query := req.URL.Query()
 		for _, vals := range query {
-			for i := range vals {
-				vals[i] = mapAddrs(vals[i], t.slot.FromHost)
+			for i, val := range vals {
+				// useSlotAddrs has changed those that the user typed. So this
+				// one is from the host, such as from its DNS servers.
+				if mapAddrs(val, t.slot.ToHost) != val {
+					return failedResponse(req, fmt.Sprintf("%s is in the main tailnet on this host, not in slot %d", val, t.slot))
+				}
+				vals[i] = mapAddrs(val, t.slot.FromHost)
 			}
 		}
 		req.URL.RawQuery = query.Encode()
@@ -120,6 +140,22 @@ func (t slotTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	res.ContentLength = int64(len(body))
 	res.Header.Del("Content-Length")
 	return res, nil
+}
+
+// failedResponse returns an answer to req with an error message, as tailscaled
+// would send it.
+func failedResponse(req *http.Request, msg string) (*http.Response, error) {
+	body, err := json.Marshal(map[string]string{"error": msg})
+	if err != nil {
+		return nil, err
+	}
+	return &http.Response{
+		Status:     "400 Bad Request",
+		StatusCode: http.StatusBadRequest,
+		Header:     http.Header{},
+		Body:       io.NopCloser(bytes.NewReader(body)),
+		Request:    req,
+	}, nil
 }
 
 // toHost returns a JSON value with the addresses that work on this host, except
