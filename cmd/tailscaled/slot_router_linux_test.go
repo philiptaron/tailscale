@@ -6,16 +6,20 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"net"
 	"net/netip"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/mdlayher/netlink"
 	"github.com/tailscale/wireguard-go/tun"
@@ -23,9 +27,11 @@ import (
 	"tailscale.com/health"
 	"tailscale.com/net/tsaddr"
 	"tailscale.com/net/tstun"
+	"tailscale.com/tstest"
 	"tailscale.com/types/logger"
 	"tailscale.com/types/preftype"
 	"tailscale.com/util/eventbus/eventbustest"
+	"tailscale.com/util/set"
 	"tailscale.com/wgengine/router"
 )
 
@@ -291,6 +297,263 @@ func withoutInterface(s, ifName string) string {
 	return ret.String()
 }
 
+// TestSlotRouterRestores checks that the slot's rules and routes follow the host's
+// own routes, and that they come back when another program deletes them.
+func TestSlotRouterRestores(t *testing.T) {
+	if !onPrivateHost(t) {
+		return
+	}
+	addOthersPolicy(t)
+	r, _ := newTestSlotRouter(t)
+	if err := r.Up(); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Set(&router.Config{
+		LocalAddrs: prefixes("100.64.1.1/32", "fd7a:115c:a1e0::1:1/128"),
+		Routes:     prefixes("10.0.0.0/8", "10.1.0.0/16", "fd00:1::/32", "fd00:1:1::/64"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	state := func() string {
+		return slotPolicy(t) + strings.Join(slotAddresses(t, "tailscale1"), "\n")
+	}
+	normal := state()
+	waitFor := func(what, want string) {
+		t.Helper()
+		if err := tstest.WaitFor(5*time.Second, func() error {
+			if got := state(); got != want {
+				return fmt.Errorf("%s:\n%s\nwant:\n%s", what, got, want)
+			}
+			return nil
+		}); err != nil {
+			t.Error(err)
+		}
+	}
+	for _, cmd := range []string{
+		"-4 rule del pref 3901",
+		"-4 rule del pref 4001 protocol kernel",
+		"-4 rule del pref 4101",
+		"-6 rule del pref 3901",
+		"-6 rule del pref 4001 protocol kernel",
+		"-6 rule del pref 4101",
+		"-4 route flush table 4001",
+		"-6 route flush table 4001",
+		"route del 10.0.0.0/8 table 4001",
+		"route add throw 10.2.0.0/16 table 4001",
+		"addr del 240.0.1.1/32 dev tailscale1",
+		"-6 addr del fd7a:115c:a201::1:1/128 dev tailscale1",
+	} {
+		time.Sleep(settle)
+		ip(t, cmd)
+		waitFor("after ip "+cmd, normal)
+	}
+
+	ip(t, `
+		link add lan0 type dummy
+		link set lan0 addrgenmode none up
+		addr add 10.1.0.1/16 dev lan0
+		addr add 10.2.0.1/24 dev lan0
+		-6 addr add fd00:1:1::1/64 dev lan0 nodad
+		-6 addr add fd00:1:2::1/64 dev lan0 nodad`)
+	waitFor("on two more networks", lines(slotRules4+`
+		10.0.0.0/8 dev tailscale1 proto 2
+		throw 10.1.0.0/16 proto 2
+		throw 10.2.0.0/24 proto 2
+		240.0.0.0/10 dev tailscale1 proto 2`+slotRules6+`
+		throw fd00:1:1::/64 dev lo proto 2
+		throw fd00:1:2::/64 dev lo proto 2
+		fd00:1::/32 dev tailscale1 proto 2
+		fd7a:115c:a201::/48 dev tailscale1 proto 2`)+"240.0.1.1/32\nfd7a:115c:a201::1:1/128")
+	ip(t, "link del lan0")
+	waitFor("after leaving them", normal)
+
+	// The host has only a default route to its gateways and DNS servers.
+	waitForThrow := func(what string, want ...string) {
+		t.Helper()
+		if err := tstest.WaitFor(5*time.Second, func() error {
+			var got []string
+			missing := set.SetOf(strings.Split(normal, "\n"))
+			for _, line := range strings.Split(state(), "\n") {
+				if missing.Contains(line) {
+					missing.Delete(line)
+				} else if dst, ok := strings.CutPrefix(line, "throw "); ok {
+					dst, _, _ = strings.Cut(dst, " ")
+					got = append(got, dst)
+				} else if !strings.HasPrefix(line, "3901:") && !strings.HasPrefix(line, "4") { // once for each IP version
+					return fmt.Errorf("%s: unexpected %q", what, line)
+				}
+			}
+			if !slices.Equal(got, want) || len(missing) > 0 {
+				return fmt.Errorf("%s: throw routes for %q, and without %q; want %q", what, got, missing.Slice(), want)
+			}
+			return nil
+		}); err != nil {
+			t.Error(err)
+		}
+	}
+	ip(t, `
+		link add wan0 type dummy
+		link set wan0 addrgenmode none up
+		addr add 198.51.100.2/32 dev wan0
+		route add default via 10.3.0.1 dev wan0 onlink
+		-6 route add default via fd00:1:3::1 dev wan0 onlink`)
+	waitForThrow("with gateways", "10.3.0.1", "fd00:1:3::1")
+	ip(t, `
+		route replace default nexthop via 10.3.0.1 dev wan0 onlink nexthop via 10.3.0.2 dev wan0 onlink
+		-6 route del default
+		-6 route add default nexthop via fd00:1:3::1 dev wan0 onlink nexthop via fd00:1:3::2 dev wan0 onlink`)
+	waitForThrow("with two gateways for each", "10.3.0.1", "10.3.0.2", "fd00:1:3::1", "fd00:1:3::2")
+	ip(t, `
+		route replace default dev wan0
+		-6 route del default
+		-6 route add default dev wan0`)
+	waitForThrow("without gateways")
+	for _, name := range []string{"/etc/resolv.conf", "/etc/resolv.pre-tailscale-backup.conf", "/run/systemd/resolve/resolv.conf", "/run/NetworkManager/no-stub-resolv.conf"} {
+		time.Sleep(settle)
+		if err := os.MkdirAll(filepath.Dir(name), 0755); err != nil {
+			t.Fatal(err)
+		}
+		// As several programs do. The address of the slot's own server is no
+		// concern of the routes.
+		if err := os.WriteFile(name+".new", []byte("nameserver 240.36.100.100\nnameserver 10.9.0.53\nnameserver fd00:1:9::53\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(name+".new", name); err != nil {
+			t.Fatal(err)
+		}
+		waitForThrow("with DNS servers in "+name, "10.9.0.53", "fd00:1:9::53")
+		for _, dst := range []string{"10.9.0.53", "fd00:1:9::53"} {
+			if got := ip(t, "route get "+dst); !strings.Contains(got, " dev wan0 ") {
+				t.Errorf("the route to the DNS server %s is %s", dst, got)
+			}
+		}
+		// Others change the file itself.
+		if err := os.WriteFile(name, []byte("nameserver 10.9.0.54\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		waitForThrow("with another DNS server in "+name, "10.9.0.54")
+		if err := os.Remove(name); err != nil {
+			t.Fatal(err)
+		}
+		waitForThrow("without " + name)
+	}
+	ip(t, "link del wan0")
+
+	// Going down takes the routes along.
+	time.Sleep(settle)
+	ip(t, "link set tailscale1 down\n link set tailscale1 up")
+	waitFor("after the interface went down and up", normal)
+}
+
+// TestSlotRouterFailsClosed checks that nothing gets into the slot when the router
+// can't restore what keeps other traffic out, and that it goes on trying.
+func TestSlotRouterFailsClosed(t *testing.T) {
+	if !onPrivateHost(t) {
+		return
+	}
+	addOthersPolicy(t)
+	ip(t, `
+		link add lan0 type dummy
+		link set lan0 addrgenmode none up`)
+	r, _ := newTestSlotRouter(t)
+	var failing atomic.Pointer[func(netlink.Message) bool]
+	rtnlFault = func(m netlink.Message) error {
+		if f := failing.Load(); f != nil && (*f)(m) {
+			return errors.New("made to fail")
+		}
+		return nil
+	}
+	defer func() {
+		r.Close()
+		rtnlFault = nil
+	}()
+	cfg := &router.Config{
+		LocalAddrs: prefixes("100.64.1.1/32", "fd7a:115c:a1e0::1:1/128"),
+		Routes:     prefixes("10.0.0.0/8", "fd00:1::/32"),
+	}
+	if err := errors.Join(r.Up(), r.Set(cfg)); err != nil {
+		t.Fatal(err)
+	}
+	normal := slotPolicy(t)
+
+	hasLookup := func(flag string) bool {
+		return strings.Contains(ip(t, flag+" -N -d rule show pref 4001"), " proto 2")
+	}
+	for i, tt := range []struct {
+		what, cmd, undo string
+		flag, otherFlag string
+		fails           func(netlink.Message) bool
+	}{
+		{"IPv4 guard", "-4 rule del pref 3901", "", "-4", "-6",
+			func(m netlink.Message) bool { return m.Header.Type == unix.RTM_NEWRULE && m.Data[0] == unix.AF_INET }},
+		{"IPv6 guard", "-6 rule del pref 3901", "", "-6", "-4",
+			func(m netlink.Message) bool { return m.Header.Type == unix.RTM_NEWRULE && m.Data[0] == unix.AF_INET6 }},
+		{"IPv4 throw route", "addr add 10.1.0.1/16 dev lan0", "addr del 10.1.0.1/16 dev lan0", "-4", "-6",
+			func(m netlink.Message) bool { return m.Header.Type == unix.RTM_NEWROUTE && m.Data[0] == unix.AF_INET }},
+		{"IPv6 throw route", "-6 addr add fd00:1:1::1/64 dev lan0 nodad", "-6 addr del fd00:1:1::1/64 dev lan0", "-6", "-4",
+			func(m netlink.Message) bool { return m.Header.Type == unix.RTM_NEWROUTE && m.Data[0] == unix.AF_INET6 }},
+	} {
+		time.Sleep(settle)
+		failing.Store(&tt.fails)
+		ip(t, tt.cmd)
+		if err := tstest.WaitFor(2*time.Second, func() error {
+			if hasLookup(tt.flag) {
+				return errors.New("traffic still gets into the slot")
+			}
+			if r.health.RouterHealth() == nil {
+				return errors.New("the problem isn't reported")
+			}
+			return nil
+		}); err != nil {
+			t.Errorf("without the %s: %v", tt.what, err)
+		}
+		if !hasLookup(tt.otherFlag) {
+			t.Errorf("without the %s: the other IP version doesn't work either", tt.what)
+		}
+		time.Sleep(settle) // Nothing else happens that could make it try.
+		failing.Store(nil)
+		if i > 0 {
+			// Once is enough to show that it tries again by itself.
+			r.checkSoon()
+		}
+		if err := tstest.WaitFor(2*slotRetryDelay, func() error {
+			checkSlotSafe(t, "after restoring the "+tt.what)
+			if !hasLookup(tt.flag) {
+				return errors.New("traffic still doesn't get into the slot")
+			}
+			return r.health.RouterHealth()
+		}); err != nil {
+			t.Errorf("after restoring the %s: %v", tt.what, err)
+		}
+		if tt.undo != "" {
+			ip(t, tt.undo)
+		}
+	}
+
+	// The engine doesn't try again after an error, and reports it until told
+	// otherwise.
+	time.Sleep(settle)
+	fails := func(netlink.Message) bool { return true }
+	failing.Store(&fails)
+	err := r.Set(cfg)
+	failing.Store(nil)
+	if err == nil {
+		t.Error("a change failed, but Set returned no error")
+	}
+	r.health.SetRouterHealth(err)
+	if err := tstest.WaitFor(2*slotRetryDelay, func() error {
+		if got := slotPolicy(t); got != normal {
+			return fmt.Errorf("rules and routes:\n%s\nwant:\n%s", got, normal)
+		}
+		return r.health.RouterHealth()
+	}); err != nil {
+		t.Errorf("after a failure in Set: %v", err)
+	}
+}
+
+// settle is enough time for a router to finish what earlier changes caused.
+const settle = 100 * time.Millisecond
+
 func TestSlotRouterWithoutIPv6(t *testing.T) {
 	if !onPrivateHost(t) {
 		return
@@ -411,6 +674,15 @@ func TestSlotRouterFailures(t *testing.T) {
 		}
 		var n atomic.Int32
 		rtnlFault = func(m netlink.Message) error {
+			// The router's own goroutine checks things at any time. Count
+			// only what the test does, so that each number always means
+			// the same change.
+			if bytes.Contains(debug.Stack(), []byte(").watch(")) {
+				if andLater && n.Load() >= failAt {
+					return errors.New("made to fail, too")
+				}
+				return nil
+			}
 			i := n.Add(1)
 			checkSlotSafe(t, fmt.Sprintf("%s: before change %d", what, i))
 			if i == failAt || andLater && i > failAt {
@@ -447,11 +719,14 @@ func TestSlotRouterFailures(t *testing.T) {
 			}
 			got := state()
 			if want != nil && !(andLater && n.Load() >= failAt) {
-				if err != nil {
-					err = r.Set(cfg)
-				}
-				if got = state(); got != want[i] || err != nil {
-					t.Errorf("%s: after Set %d: error %v and\n%s\nwant:\n%s", what, i, err, got, want[i])
+				// The router tries again by itself.
+				if err := tstest.WaitFor(5*time.Second, func() error {
+					if got = state(); got != want[i] {
+						return fmt.Errorf("%s: after Set %d:\n%s\nwant:\n%s", what, i, got, want[i])
+					}
+					return nil
+				}); err != nil {
+					t.Error(err)
 				}
 			}
 			states = append(states, got)
