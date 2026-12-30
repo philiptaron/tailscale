@@ -83,6 +83,7 @@ func useSlot(s tsaddr.Slot) error {
 	if err := checkSlotFeatures(feature.Registered()); err != nil {
 		return err
 	}
+	restrictControlServer()
 
 	// logpolicy keeps the ID under which tailscaled logs in systemd's state
 	// directory. Without systemd, it would use slot 0's directory and so
