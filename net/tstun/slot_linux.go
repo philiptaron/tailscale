@@ -197,6 +197,13 @@ func (d *SlotDevice) toTailnet(p *packet.Parsed) bool {
 		d.logf("dropped %v: unsupported protocol", p)
 		return false
 	}
+	if p.IsError() && !translateQuoted(p,
+		d.peerFromHost,
+		func(ip netip.Addr) (netip.Addr, bool) { return own, ip == src },
+	) {
+		d.logf("dropped %v: an ICMP error about someone else's packet", p)
+		return false
+	}
 	if !setAddrs(p, own, peer) {
 		return false
 	}
@@ -238,7 +245,15 @@ func (d *SlotDevice) toHost(p *packet.Parsed) bool {
 		d.logf("dropped %v: not part of a connection", p)
 		return false
 	}
-	return setAddrs(p, peer, d.slot.ToHost(own))
+	ownOnHost := d.slot.ToHost(own)
+	if p.IsError() && !translateQuoted(p,
+		func(ip netip.Addr) (netip.Addr, bool) { return ownOnHost, ip == own },
+		d.peerFromTailnet,
+	) {
+		d.logf("dropped %v: an ICMP error about someone else's packet", p)
+		return false
+	}
+	return setAddrs(p, peer, ownOnHost)
 }
 
 // allSlots are the ranges that contain those of all slots but 0.
@@ -279,11 +294,39 @@ func canTranslate(p *packet.Parsed) bool {
 	case ipproto.TCP, ipproto.UDP, ipproto.SCTP, ipproto.Fragment:
 		return true
 	case ipproto.ICMPv4:
-		return p.IPVersion == 4 && (p.IsEchoRequest() || p.IsEchoResponse())
+		return p.IPVersion == 4 && (p.IsEchoRequest() || p.IsEchoResponse() || p.IsError())
 	case ipproto.ICMPv6:
-		return p.IPVersion == 6 && (p.IsEchoRequest() || p.IsEchoResponse())
+		return p.IPVersion == 6 && (p.IsEchoRequest() || p.IsEchoResponse() || p.IsError())
 	}
 	return false
+}
+
+// icmpHeaderLen is the length of the header of an ICMP error. The start of the
+// packet that caused it follows.
+const icmpHeaderLen = 8
+
+// translateQuoted translates the packet that an ICMP error quotes. Otherwise the
+// kernel couldn't tell which connection the error is about. The two functions
+// return false for an address that the packet can't have.
+func translateQuoted(p *packet.Parsed, src, dst func(netip.Addr) (netip.Addr, bool)) bool {
+	icmp := p.Transport()
+	quoted := icmp[icmpHeaderLen:]
+	h, ok := parseIPHeader(quoted)
+	if !ok {
+		return false
+	}
+	newSrc, srcOK := src(h.src)
+	newDst, dstOK := dst(h.dst)
+	if !srcOK || !dstOK {
+		return false
+	}
+	// The error's own checksum covers the quoted packet. What changes in that
+	// is within the first 128 bytes.
+	var before [128]byte
+	n := copy(before[:], quoted) &^ 1
+	h.setAddrs(newSrc, newDst)
+	updateChecksum(icmp[2:4], before[:n], quoted[:n])
+	return true
 }
 
 // setAddrs replaces the addresses of p. It returns false if p has a header that
@@ -299,7 +342,8 @@ func setAddrs(p *packet.Parsed, src, dst netip.Addr) bool {
 	return true
 }
 
-// ipHeader is the header of an IP packet.
+// ipHeader is the header of an IP packet that can be cut off anywhere after it.
+// That is why this isn't a [packet.Parsed].
 type ipHeader struct {
 	b        []byte // the whole packet
 	src, dst netip.Addr
@@ -375,7 +419,7 @@ func (h ipHeader) setAddrs(src, dst netip.Addr) {
 		return // The checksum, if any, doesn't cover the addresses.
 	}
 	if len(h.payload) < at+2 {
-		return
+		return // This is a quoted packet, cut off before its checksum.
 	}
 	sum := h.payload[at : at+2]
 	isUDP := h.proto == ipproto.UDP
