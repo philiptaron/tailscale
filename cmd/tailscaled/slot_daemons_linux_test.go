@@ -12,6 +12,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -474,9 +475,32 @@ func TestSlotDaemons(t *testing.T) {
 	}
 
 	// But "tailscale serve" and Tailscale SSH work.
-	const servePort, sshPort = 7010, 22
+	const servePort, webPort, busyPort, sshPort = 7010, 7011, 7012, 22
+	for _, ip := range []netip.Addr{host(n.self4), host(n.self6)} {
+		ln, err := net.Listen("tcp", netip.AddrPortFrom(ip, busyPort).String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+	}
+	web := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, "for %s", r.Header.Get("Tailscale-User-Login"))
+	}))
+	defer web.Close()
+	st, err := n.slot1.StatusWithoutPeers(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	webName := strings.TrimSuffix(st.Self.DNSName, ".")
 	if err := n.slot1.SetServeConfig(t.Context(), &ipn.ServeConfig{
-		TCP: map[uint16]*ipn.TCPPortHandler{servePort: {TCPForward: fmt.Sprintf("127.0.0.1:%d", whoPort)}},
+		TCP: map[uint16]*ipn.TCPPortHandler{
+			servePort: {TCPForward: fmt.Sprintf("127.0.0.1:%d", whoPort)},
+			busyPort:  {TCPForward: fmt.Sprintf("127.0.0.1:%d", whoPort)},
+			webPort:   {HTTP: true},
+		},
+		Web: map[ipn.HostPort]*ipn.WebServerConfig{
+			ipn.HostPort(fmt.Sprintf("%s:%d", webName, webPort)): {Handlers: map[string]*ipn.HTTPHandler{"/": {Proxy: web.URL}}},
+		},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -507,6 +531,63 @@ func TestSlotDaemons(t *testing.T) {
 			}); err != nil {
 				t.Errorf("from the work tailnet to port %d: %v", port, err)
 			}
+		}
+	}
+	// This host reaches what it serves, too, and as its own user.
+	user := "for " + st.User[st.Self.UserID].LoginName
+	for _, dst := range []netip.Addr{host(n.self4), host(n.self6)} {
+		if err := tstest.WaitFor(5*time.Second, func() error {
+			c, err := net.DialTimeout("tcp", netip.AddrPortFrom(dst, servePort).String(), time.Second)
+			if err != nil {
+				return err
+			}
+			defer c.Close()
+			c.SetDeadline(time.Now().Add(time.Second))
+			if got, err := io.ReadAll(c); string(got) != "host 127.0.0.1" {
+				return fmt.Errorf("got %q, %w", got, err)
+			}
+			req, err := http.NewRequest("GET", fmt.Sprintf("http://%s/", netip.AddrPortFrom(dst, webPort)), nil)
+			if err != nil {
+				return err
+			}
+			req.Host = fmt.Sprintf("%s:%d", webName, webPort)
+			res, err := http.DefaultClient.Do(req)
+			if err != nil {
+				return err
+			}
+			defer res.Body.Close()
+			if got, err := io.ReadAll(res.Body); string(got) != user {
+				return fmt.Errorf("got %q, %w; want %q", got, err, user)
+			}
+			return nil
+		}); err != nil {
+			t.Errorf("from this host to what it serves at %v: %v", dst, err)
+		}
+		var c net.Conn
+		var err error
+		n.lan.do(func() {
+			c, err = net.DialTimeout("tcp", netip.AddrPortFrom(dst, servePort).String(), 300*time.Millisecond)
+		})
+		if err == nil {
+			c.Close()
+			t.Errorf("the LAN reaches what slot 1 serves at %v", dst)
+		}
+	}
+	// The log only has the ports that something else on this host uses.
+	for _, ip := range []netip.Addr{n.self4, n.self6} {
+		want := fmt.Sprintf("localListener failed to listen on %v, ", netip.AddrPortFrom(ip, busyPort))
+		if err := tstest.WaitFor(5*time.Second, func() error {
+			if !strings.Contains(n.slot1.log(t), want) {
+				return fmt.Errorf("slot 1 didn't log %q", want)
+			}
+			return nil
+		}); err != nil {
+			t.Error(err)
+		}
+	}
+	for _, line := range strings.Split(n.slot1.log(t), "\n") {
+		if strings.Contains(line, "localListener") && !strings.Contains(line, fmt.Sprintf(":%d, ", busyPort)) && !strings.Contains(line, "[RATELIMIT]") {
+			t.Errorf("slot 1 logged: %s", line)
 		}
 	}
 }

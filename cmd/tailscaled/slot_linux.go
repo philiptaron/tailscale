@@ -110,6 +110,7 @@ func useSlot(s tsaddr.Slot) error {
 		return err
 	}
 	restrictControlServer()
+	ipnlocal.Slot = s
 	ipnlocal.RefusePeerAPIDNS = true
 
 	// logpolicy keeps the ID under which tailscaled logs in systemd's state
