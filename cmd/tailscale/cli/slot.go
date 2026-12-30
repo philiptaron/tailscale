@@ -37,6 +37,9 @@ func applySlot(root *ffcli.Command, args []string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	if len(args) > 1 && args[0] == "completion" && args[1] == "__complete" {
+		slot, args = cutSlotForCompletion(root, args)
+	}
 	if slot > 0 {
 		localClient.Socket = slotSocket(int(slot))
 		localClient.UseSocketOnly = true
@@ -111,6 +114,22 @@ func cutSlot(root *ffcli.Command, args []string) (_ tsaddr.Slot, rest []string, 
 		return 0, nil, errors.New("--slot and --socket can't be used together")
 	}
 	return slot, append(rest, args...), nil
+}
+
+// cutSlotForCompletion is cutSlot for "completion __complete -- words...", which
+// shells run to complete the last of the words. Suggestions such as the names of
+// peers come from the slot that those words name.
+func cutSlotForCompletion(root *ffcli.Command, args []string) (_ tsaddr.Slot, rest []string) {
+	start := slices.Index(args, "--") + 1
+	last := len(args) - 1
+	if start == 0 || start > last {
+		return 0, args
+	}
+	slot, words, err := cutSlot(root, args[start:last])
+	if err != nil {
+		return 0, args // The command line isn't finished.
+	}
+	return slot, slices.Concat(args[:start], words, args[last:])
 }
 
 // hasSlotFlag reports whether args has a --slot before any "--".
