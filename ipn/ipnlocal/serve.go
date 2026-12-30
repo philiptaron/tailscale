@@ -167,6 +167,7 @@ func (b *LocalBackend) newServeListener(ctx context.Context, ap netip.AddrPort, 
 
 		handler: func(conn net.Conn) error {
 			srcAddr := conn.RemoteAddr().(*net.TCPAddr).AddrPort()
+			srcAddr = netip.AddrPortFrom(Slot.FromHost(srcAddr.Addr()), srcAddr.Port())
 			handler := b.tcpHandlerForServe(ap.Port(), srcAddr, nil)
 			if handler == nil {
 				b.logf("[unexpected] local-serve: no handler for %v to port %v", srcAddr, ap.Port())
@@ -195,7 +196,7 @@ func (s *localListener) Close() error {
 // Listen is retried until the context is canceled.
 func (s *localListener) Run() {
 	for {
-		ip := s.ap.Addr()
+		ip := Slot.ToHost(s.ap.Addr())
 		ipStr := ip.String()
 
 		var lc net.ListenConfig
